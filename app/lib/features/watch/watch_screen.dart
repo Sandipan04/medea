@@ -1,0 +1,771 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:media_kit/media_kit.dart';
+import 'package:media_kit_video/media_kit_video.dart';
+
+import '../../core/catalog/catalog_models.dart' as catalog;
+import '../../core/catalog/progress_controller.dart';
+import '../../core/player/medea_player.dart';
+import '../../core/s3/s3_client.dart';
+import 'playback_target.dart';
+
+/// Distraction-free theatre player for a single [PlaybackTarget].
+///
+/// Generates a short-to-medium lived presigned `GET` URL, resumes from saved
+/// progress, exposes audio/subtitle/speed controls, and syncs progress back to
+/// `meta/progress.json`.
+class WatchScreen extends StatefulWidget {
+  const WatchScreen({
+    super.key,
+    required this.target,
+    required this.s3,
+    required this.progressController,
+  });
+
+  final PlaybackTarget target;
+  final S3Client s3;
+  final ProgressController progressController;
+
+  @override
+  State<WatchScreen> createState() => _WatchScreenState();
+}
+
+class _WatchScreenState extends State<WatchScreen> {
+  static const Duration _presignLifetime = Duration(hours: 6);
+  static const List<double> _speeds = <double>[0.75, 1.0, 1.25, 1.5, 2.0];
+
+  late final MedeaPlayer _player;
+  late final VideoController _videoController;
+  final List<StreamSubscription<dynamic>> _subscriptions =
+      <StreamSubscription<dynamic>>[];
+
+  final ValueNotifier<Duration> _position = ValueNotifier<Duration>(
+    Duration.zero,
+  );
+  final ValueNotifier<Duration> _duration = ValueNotifier<Duration>(
+    Duration.zero,
+  );
+  final ValueNotifier<bool> _playing = ValueNotifier<bool>(false);
+  final ValueNotifier<bool> _buffering = ValueNotifier<bool>(true);
+  final ValueNotifier<double> _volume = ValueNotifier<double>(100);
+  final ValueNotifier<double> _rate = ValueNotifier<double>(1.0);
+  final ValueNotifier<double?> _scrubMillis = ValueNotifier<double?>(null);
+
+  Duration _lastProgressPosition = Duration.zero;
+  bool _wasPlaying = false;
+  bool _muted = false;
+  double _volumeBeforeMute = 100;
+  bool _disposed = false;
+  String? _errorMessage;
+  Uri? _presignedUrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _player = MedeaPlayer();
+    _videoController = _player.controller;
+    _bindStreams();
+    unawaited(_startPlayback());
+  }
+
+  void _bindStreams() {
+    _subscriptions.add(_player.position.listen(_onPosition));
+    _subscriptions.add(
+      _player.duration.listen((value) {
+        if (!_disposed) {
+          _duration.value = value;
+        }
+      }),
+    );
+    _subscriptions.add(_player.playing.listen(_onPlaying));
+    _subscriptions.add(
+      _player.buffering.listen((value) {
+        if (!_disposed) {
+          _buffering.value = value;
+        }
+      }),
+    );
+    _subscriptions.add(
+      _player.volume.listen((value) {
+        if (!_disposed) {
+          _volume.value = value;
+        }
+      }),
+    );
+    _subscriptions.add(
+      _player.rate.listen((value) {
+        if (!_disposed) {
+          _rate.value = value;
+        }
+      }),
+    );
+  }
+
+  Future<void> _startPlayback() async {
+    if (widget.target.storageKey.isEmpty) {
+      setState(() => _errorMessage = 'This title has no video file.');
+      return;
+    }
+
+    final uri = widget.s3.presignGetUrl(
+      widget.target.storageKey,
+      expires: _presignLifetime,
+    );
+    _presignedUrl = uri;
+    final resume = widget.progressController.resumePositionFor(
+      widget.target.itemId,
+    );
+
+    try {
+      await _player.openStream(uri, startAt: resume);
+    } catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() => _errorMessage = 'Could not start playback: $error');
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Progress sync
+  // ---------------------------------------------------------------------------
+
+  void _onPosition(Duration position) {
+    if (_disposed) {
+      return;
+    }
+    _position.value = position;
+
+    final duration = _duration.value;
+    if (duration.inSeconds <= 0) {
+      return;
+    }
+    // Coalesce UI updates; the controller applies the 15s remote throttle.
+    if ((position - _lastProgressPosition).inSeconds.abs() < 5) {
+      return;
+    }
+    _lastProgressPosition = position;
+    unawaited(
+      widget.progressController.updateProgress(
+        itemId: widget.target.itemId,
+        positionSec: position.inSeconds,
+        durationSec: duration.inSeconds,
+      ),
+    );
+  }
+
+  void _onPlaying(bool playing) {
+    if (_disposed) {
+      return;
+    }
+    _playing.value = playing;
+    if (!playing && _wasPlaying) {
+      unawaited(_syncProgress(force: true));
+    }
+    _wasPlaying = playing;
+  }
+
+  Future<void> _syncProgress({required bool force}) async {
+    final duration = _duration.value;
+    if (duration.inSeconds <= 0) {
+      return;
+    }
+    final position = _position.value;
+    _lastProgressPosition = position;
+    await widget.progressController.updateProgress(
+      itemId: widget.target.itemId,
+      positionSec: position.inSeconds,
+      durationSec: duration.inSeconds,
+      forceSync: force,
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Playback actions
+  // ---------------------------------------------------------------------------
+
+  void _togglePlay() {
+    unawaited(_player.playOrPause());
+  }
+
+  void _seekRelative(Duration delta) {
+    final duration = _duration.value;
+    var target = _position.value + delta;
+    if (target < Duration.zero) {
+      target = Duration.zero;
+    }
+    if (duration > Duration.zero && target > duration) {
+      target = duration;
+    }
+    unawaited(_player.seek(target));
+  }
+
+  void _changeVolume(double delta) {
+    final current = _player.state.volume;
+    final next = (current + delta).clamp(0.0, 100.0);
+    if (next > 0) {
+      _muted = false;
+    }
+    unawaited(_player.setVolume(next));
+  }
+
+  void _toggleMute() {
+    if (_muted) {
+      _muted = false;
+      unawaited(
+        _player.setVolume(_volumeBeforeMute <= 0 ? 100 : _volumeBeforeMute),
+      );
+    } else {
+      final current = _player.state.volume;
+      _volumeBeforeMute = current <= 0 ? 100 : current;
+      _muted = true;
+      unawaited(_player.setVolume(0));
+    }
+  }
+
+  void _setRate(double rate) {
+    unawaited(_player.setRate(rate));
+  }
+
+  void _handleEscape() {
+    Navigator.of(context).maybePop();
+  }
+
+  /// Hands the current stream to an external `mpv` instance for zero-copy
+  /// Wayland hardware playback (Linux escape hatch).
+  Future<void> _openInMpv() async {
+    final url = _presignedUrl;
+    if (url == null) {
+      return;
+    }
+    await _player.pause();
+    try {
+      await Process.start('mpv', <String>[
+        '--hwdec=vaapi',
+        '--force-media-title=${widget.target.title}',
+        url.toString(),
+      ]);
+    } catch (error) {
+      if (!mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not launch mpv: $error')),
+      );
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Pickers
+  // ---------------------------------------------------------------------------
+
+  Future<void> _showAudioPicker() async {
+    final audioTracks = _player.state.tracks.audio;
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: const Color(0xFF15151C),
+      builder: (sheetContext) {
+        return SafeArea(
+          child: ListView(
+            shrinkWrap: true,
+            children: <Widget>[
+              const ListTile(dense: true, title: Text('Audio track')),
+              if (audioTracks.isEmpty)
+                const ListTile(title: Text('No audio tracks detected')),
+              for (final track in audioTracks)
+                ListTile(
+                  leading: const Icon(Icons.audiotrack),
+                  title: Text(_audioLabel(track)),
+                  selected: _player.state.track.audio.id == track.id,
+                  onTap: () {
+                    Navigator.of(sheetContext).pop();
+                    unawaited(_player.selectAudioTrack(track));
+                  },
+                ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Future<void> _showSubtitlePicker() async {
+    final embedded = _player.state.tracks.subtitle;
+    final externals = widget.target.externalSubtitles;
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: const Color(0xFF15151C),
+      builder: (sheetContext) {
+        return SafeArea(
+          child: ListView(
+            shrinkWrap: true,
+            children: <Widget>[
+              const ListTile(dense: true, title: Text('Subtitles')),
+              ListTile(
+                leading: const Icon(Icons.subtitles_off),
+                title: const Text('Off'),
+                selected: _player.state.track.subtitle.id == 'no',
+                onTap: () {
+                  Navigator.of(sheetContext).pop();
+                  unawaited(_player.selectSubtitleTrack(SubtitleTrack.no()));
+                },
+              ),
+              for (final track in embedded)
+                ListTile(
+                  leading: const Icon(Icons.subtitles),
+                  title: Text(_subtitleLabel(track)),
+                  subtitle: Text(track.codec ?? 'embedded'),
+                  selected: _player.state.track.subtitle.id == track.id,
+                  onTap: () {
+                    Navigator.of(sheetContext).pop();
+                    unawaited(_player.selectSubtitleTrack(track));
+                  },
+                ),
+              for (final track in externals)
+                ListTile(
+                  leading: const Icon(Icons.file_download_outlined),
+                  title: Text(track.label),
+                  subtitle: Text('${track.lang} · ${track.format}'),
+                  onTap: () {
+                    Navigator.of(sheetContext).pop();
+                    unawaited(_selectExternalSubtitle(track));
+                  },
+                ),
+              if (embedded.isEmpty && externals.isEmpty)
+                const ListTile(title: Text('No subtitles available')),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Future<void> _selectExternalSubtitle(catalog.SubtitleTrack track) async {
+    if (track.storageKey.isEmpty) {
+      return;
+    }
+    final uri = widget.s3.presignGetUrl(
+      track.storageKey,
+      expires: _presignLifetime,
+    );
+    try {
+      await _player.selectExternalSubtitle(
+        presignedSubUrl: uri,
+        label: track.label,
+        lang: track.lang,
+      );
+    } catch (error) {
+      if (!mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not load subtitles: $error')),
+      );
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Lifecycle
+  // ---------------------------------------------------------------------------
+
+  @override
+  void dispose() {
+    _disposed = true;
+    final duration = _duration.value;
+    if (duration.inSeconds > 0) {
+      unawaited(
+        widget.progressController.updateProgress(
+          itemId: widget.target.itemId,
+          positionSec: _position.value.inSeconds,
+          durationSec: duration.inSeconds,
+          forceSync: true,
+        ),
+      );
+    }
+    for (final subscription in _subscriptions) {
+      unawaited(subscription.cancel());
+    }
+    unawaited(_player.dispose());
+    _position.dispose();
+    _duration.dispose();
+    _playing.dispose();
+    _buffering.dispose();
+    _volume.dispose();
+    _rate.dispose();
+    _scrubMillis.dispose();
+    super.dispose();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Build
+  // ---------------------------------------------------------------------------
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: CallbackShortcuts(
+        bindings: _shortcuts(),
+        child: Focus(
+          autofocus: true,
+          child: Stack(
+            fit: StackFit.expand,
+            children: <Widget>[
+              Video(
+                controller: _videoController,
+                controls: NoVideoControls,
+                fit: BoxFit.contain,
+                fill: Colors.black,
+              ),
+              if (_errorMessage != null) _errorOverlay(),
+              _topBar(context),
+              _bottomBar(),
+              _bufferingIndicator(),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Map<ShortcutActivator, VoidCallback> _shortcuts() {
+    return <ShortcutActivator, VoidCallback>{
+      const SingleActivator(LogicalKeyboardKey.space): _togglePlay,
+      const SingleActivator(LogicalKeyboardKey.arrowLeft): () =>
+          _seekRelative(const Duration(seconds: -5)),
+      const SingleActivator(LogicalKeyboardKey.arrowRight): () =>
+          _seekRelative(const Duration(seconds: 5)),
+      const SingleActivator(LogicalKeyboardKey.arrowLeft, shift: true): () =>
+          _seekRelative(const Duration(seconds: -30)),
+      const SingleActivator(LogicalKeyboardKey.arrowRight, shift: true): () =>
+          _seekRelative(const Duration(seconds: 30)),
+      const SingleActivator(LogicalKeyboardKey.arrowUp): () => _changeVolume(5),
+      const SingleActivator(LogicalKeyboardKey.arrowDown): () =>
+          _changeVolume(-5),
+      const SingleActivator(LogicalKeyboardKey.keyM): _toggleMute,
+      const SingleActivator(LogicalKeyboardKey.escape): _handleEscape,
+    };
+  }
+
+  Widget _topBar(BuildContext context) {
+    return Positioned(
+      top: 0,
+      left: 0,
+      right: 0,
+      child: DecoratedBox(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: <Color>[Colors.black87, Colors.transparent],
+          ),
+        ),
+        child: SafeArea(
+          bottom: false,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+            child: Row(
+              children: <Widget>[
+                IconButton(
+                  tooltip: 'Back',
+                  icon: const Icon(Icons.arrow_back),
+                  onPressed: () => Navigator.of(context).maybePop(),
+                ),
+                Expanded(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        widget.target.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      if (widget.target.subtitle != null)
+                        Text(
+                          widget.target.subtitle!,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: Colors.white70,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Audio track',
+                  icon: const Icon(Icons.audiotrack),
+                  onPressed: _showAudioPicker,
+                ),
+                IconButton(
+                  tooltip: 'Subtitles',
+                  icon: const Icon(Icons.subtitles_outlined),
+                  onPressed: _showSubtitlePicker,
+                ),
+                _speedButton(),
+                if (Platform.isLinux)
+                  IconButton(
+                    tooltip: 'Open in external mpv',
+                    icon: const Icon(Icons.open_in_new),
+                    onPressed: _openInMpv,
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _speedButton() {
+    return ValueListenableBuilder<double>(
+      valueListenable: _rate,
+      builder: (context, rate, _) {
+        return PopupMenuButton<double>(
+          tooltip: 'Playback speed',
+          onSelected: _setRate,
+          icon: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              const Icon(Icons.speed),
+              const SizedBox(width: 2),
+              Text(_formatRate(rate), style: const TextStyle(fontSize: 12)),
+            ],
+          ),
+          itemBuilder: (context) => <PopupMenuEntry<double>>[
+            for (final speed in _speeds)
+              PopupMenuItem<double>(
+                value: speed,
+                child: Text(_formatRate(speed)),
+              ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _bottomBar() {
+    return Positioned(
+      bottom: 0,
+      left: 0,
+      right: 0,
+      child: DecoratedBox(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.bottomCenter,
+            end: Alignment.topCenter,
+            colors: <Color>[Colors.black87, Colors.transparent],
+          ),
+        ),
+        child: SafeArea(
+          top: false,
+          child: AnimatedBuilder(
+            animation: Listenable.merge(<Listenable>[
+              _position,
+              _duration,
+              _playing,
+              _volume,
+              _scrubMillis,
+            ]),
+            builder: (context, _) {
+              final durationMs = _duration.value.inMilliseconds.toDouble();
+              final livePositionMs = _position.value.inMilliseconds.toDouble();
+              final upper = durationMs > 0 ? durationMs : 0.0;
+              final shownPositionMs = (_scrubMillis.value ?? livePositionMs)
+                  .clamp(0.0, upper);
+              final max = durationMs > 0 ? durationMs : 1.0;
+              return Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Row(
+                      children: <Widget>[
+                        Text(
+                          _formatDuration(
+                            Duration(milliseconds: shownPositionMs.round()),
+                          ),
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                        Expanded(
+                          child: Slider(
+                            value: shownPositionMs.clamp(0.0, max),
+                            max: max,
+                            onChangeStart: (value) =>
+                                _scrubMillis.value = value,
+                            onChanged: (value) => _scrubMillis.value = value,
+                            onChangeEnd: (value) {
+                              _scrubMillis.value = null;
+                              unawaited(
+                                _player.seek(
+                                  Duration(milliseconds: value.round()),
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                        Text(
+                          _formatDuration(_duration.value),
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      ],
+                    ),
+                    Row(
+                      children: <Widget>[
+                        IconButton(
+                          tooltip: 'Play / pause',
+                          onPressed: _togglePlay,
+                          icon: Icon(
+                            _playing.value ? Icons.pause : Icons.play_arrow,
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: 'Back 5s',
+                          onPressed: () =>
+                              _seekRelative(const Duration(seconds: -5)),
+                          icon: const Icon(Icons.replay_5),
+                        ),
+                        IconButton(
+                          tooltip: 'Forward 5s',
+                          onPressed: () =>
+                              _seekRelative(const Duration(seconds: 5)),
+                          icon: const Icon(Icons.forward_5),
+                        ),
+                        const Spacer(),
+                        IconButton(
+                          tooltip: 'Mute',
+                          onPressed: _toggleMute,
+                          icon: Icon(
+                            _volume.value <= 0
+                                ? Icons.volume_off
+                                : (_volume.value < 50
+                                      ? Icons.volume_down
+                                      : Icons.volume_up),
+                          ),
+                        ),
+                        SizedBox(
+                          width: 120,
+                          child: Slider(
+                            value: _volume.value.clamp(0.0, 100.0),
+                            max: 100,
+                            onChanged: (value) {
+                              _muted = value <= 0;
+                              unawaited(_player.setVolume(value));
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _bufferingIndicator() {
+    return ValueListenableBuilder<bool>(
+      valueListenable: _buffering,
+      builder: (context, buffering, _) {
+        if (!buffering) {
+          return const SizedBox.shrink();
+        }
+        return const IgnorePointer(
+          child: Center(child: CircularProgressIndicator()),
+        );
+      },
+    );
+  }
+
+  Widget _errorOverlay() {
+    return Positioned.fill(
+      child: ColoredBox(
+        color: Colors.black.withValues(alpha: 0.85),
+        child: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                const Icon(Icons.error_outline, size: 40),
+                const SizedBox(height: 12),
+                Text(
+                  _errorMessage ?? 'Playback error',
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 16),
+                FilledButton(
+                  onPressed: () => Navigator.of(context).maybePop(),
+                  child: const Text('Back to library'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Formatting helpers
+  // ---------------------------------------------------------------------------
+
+  static String _formatRate(double rate) {
+    final text = rate == rate.roundToDouble()
+        ? rate.toStringAsFixed(1)
+        : rate.toString();
+    return '${text}x';
+  }
+
+  static String _formatDuration(Duration duration) {
+    final total = duration.inSeconds;
+    final hours = total ~/ 3600;
+    final minutes = (total % 3600) ~/ 60;
+    final seconds = total % 60;
+    final mm = minutes.toString().padLeft(2, '0');
+    final ss = seconds.toString().padLeft(2, '0');
+    if (hours > 0) {
+      return '${hours.toString().padLeft(2, '0')}:$mm:$ss';
+    }
+    return '$mm:$ss';
+  }
+
+  static String _audioLabel(AudioTrack track) {
+    final title = track.title;
+    if (title != null && title.isNotEmpty) {
+      return title;
+    }
+    final language = track.language;
+    if (language != null && language.isNotEmpty) {
+      return 'Audio ($language)';
+    }
+    return 'Audio ${track.id}';
+  }
+
+  static String _subtitleLabel(SubtitleTrack track) {
+    final title = track.title;
+    if (title != null && title.isNotEmpty) {
+      return title;
+    }
+    final language = track.language;
+    if (language != null && language.isNotEmpty) {
+      return 'Subtitle ($language)';
+    }
+    return 'Subtitle ${track.id}';
+  }
+}

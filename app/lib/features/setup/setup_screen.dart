@@ -11,10 +11,13 @@ import '../../core/s3/s3_client.dart';
 
 /// Phase 1 entry point: collect S3 credentials and verify the connection.
 class SetupScreen extends StatefulWidget {
-  const SetupScreen({super.key, this.repository});
+  const SetupScreen({super.key, this.repository, this.onSaved});
 
   /// Injectable repository, primarily for widget tests.
   final ConfigRepository? repository;
+
+  /// Invoked after the configuration is saved successfully.
+  final VoidCallback? onSaved;
 
   @override
   State<SetupScreen> createState() => _SetupScreenState();
@@ -106,6 +109,7 @@ class _SetupScreenState extends State<SetupScreen> {
         return;
       }
       _showSnack('Configuration saved securely.');
+      widget.onSaved?.call();
     } on ConfigStorageException catch (error) {
       if (!mounted) {
         return;
@@ -400,10 +404,7 @@ class _SetupScreenState extends State<SetupScreen> {
               const SizedBox(height: 2),
               Text(
                 'Connect to your Garage S3 bucket',
-                style: TextStyle(
-                  fontSize: 13,
-                  color: colors.onSurfaceVariant,
-                ),
+                style: TextStyle(fontSize: 13, color: colors.onSurfaceVariant),
               ),
             ],
           ),
@@ -487,9 +488,9 @@ class _SetupScreenState extends State<SetupScreen> {
   Widget _buildStepRow(int index, _TestStep step, ColorScheme colors) {
     final (IconData icon, Color color) = switch (step.status) {
       _StepStatus.pending => (
-          Icons.radio_button_unchecked,
-          colors.onSurfaceVariant,
-        ),
+        Icons.radio_button_unchecked,
+        colors.onSurfaceVariant,
+      ),
       _StepStatus.running => (Icons.autorenew, colors.primary),
       _StepStatus.success => (Icons.check_circle, Colors.greenAccent),
       _StepStatus.failure => (Icons.error, colors.error),
@@ -507,10 +508,7 @@ class _SetupScreenState extends State<SetupScreen> {
               Expanded(
                 child: Text(
                   '${index + 1}. ${step.label}',
-                  style: TextStyle(
-                    fontSize: 13,
-                    color: colors.onSurface,
-                  ),
+                  style: TextStyle(fontSize: 13, color: colors.onSurface),
                 ),
               ),
               if (step.status == _StepStatus.running)
