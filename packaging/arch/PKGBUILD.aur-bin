@@ -1,0 +1,54 @@
+# Maintainer: Your Name <you@example.com>
+#
+# AUR package: medea-bin
+#
+# Downloads the prebuilt Linux tarball published on the GitHub Release page and
+# repackages it. Intended as a ready-to-publish AUR template.
+#
+# BEFORE PUBLISHING:
+#   1. Replace every YOUR_GITHUB_USER with your real GitHub username.
+#   2. Upload the release asset:
+#        medea-v${pkgver}-linux-x86_64.tar.gz
+#      to https://github.com/YOUR_GITHUB_USER/medea/releases/tag/v${pkgver}
+#   3. Download that tarball and compute its checksum:
+#        sha256sum medea-v1.0.0-linux-x86_64.tar.gz
+#   4. Replace the 'SKIP' below with that hash, then bump pkgrel.
+#
+# Run `updpkgsums` to refresh the checksum automatically once the tarball is
+# reachable.
+
+pkgname=medea-bin
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Personal S3-backed media player for movies, series and anime (binary release)"
+arch=('x86_64')
+url="https://github.com/YOUR_GITHUB_USER/medea"
+license=('AGPL-3.0-only')
+depends=('gtk3' 'mpv' 'libsecret' 'gcc-libs')
+optdepends=(
+  'gnome-keyring: Secret Service daemon for encrypted credential storage'
+  'kdialog: native file picker for uploads'
+  'zenity: alternative file picker for uploads'
+  'intel-media-driver: VA-API hardware decoding on Intel GPUs'
+)
+provides=('medea')
+conflicts=('medea')
+options=('!strip' '!debug')
+source=("medea-v${pkgver}-linux-x86_64.tar.gz::https://github.com/YOUR_GITHUB_USER/medea/releases/download/v${pkgver}/medea-v${pkgver}-linux-x86_64.tar.gz")
+# TODO: replace 'SKIP' with the SHA-256 of the uploaded release tarball.
+sha256sums=('SKIP')
+
+package() {
+  local srcdir_bundle="$srcdir/medea-v${pkgver}-linux-x86_64"
+
+  install -d "$pkgdir/opt/medea"
+  cp -a "$srcdir_bundle/medea" "$srcdir_bundle/lib" "$srcdir_bundle/data" \
+    "$pkgdir/opt/medea/"
+
+  install -Dm755 "$srcdir_bundle/medea.sh" \
+    "$pkgdir/usr/bin/medea"
+  install -Dm644 "$srcdir_bundle/medea.desktop" \
+    "$pkgdir/usr/share/applications/medea.desktop"
+  install -Dm644 "$srcdir_bundle/medea.svg" \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/medea.svg"
+}

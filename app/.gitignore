@@ -46,3 +46,17 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
+
+# SDK toolchains (never commit)
+development/
+Android/
+
+# Release artifacts
+dist/
+*.pkg.tar.zst
+*.tar.gz
+
+# Signing material — NEVER commit keys or their properties
+*.jks
+*.keystore
+key.properties

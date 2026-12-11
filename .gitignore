@@ -1,5 +1,27 @@
+# Flutter / Android SDK toolchains (never commit)
 development/
 Android/
 
+# Local-only project notes
 AGENTS.md
 SPEC.md
+
+# Build & release artifacts
+dist/
+build/
+*.pkg.tar.zst
+*.tar.gz
+
+# makepkg staging inside packaging/
+packaging/arch/src/
+packaging/arch/pkg/
+
+# Signing material — NEVER commit keys or their properties
+*.jks
+*.keystore
+key.properties
+
+# Editor / OS noise
+.DS_Store
+.idea/
+.vscode/

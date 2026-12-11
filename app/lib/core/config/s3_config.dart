@@ -19,7 +19,7 @@ class S3Config {
 
   /// Base URL of the S3 server, without a trailing slash.
   ///
-  /// Example: `https://my-oci-s3.duckdns.org`
+  /// Example: `https://s3.example.com`
   final String endpoint;
 
   /// Name of the bucket that stores Medea's objects.

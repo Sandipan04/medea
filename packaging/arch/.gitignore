@@ -1,0 +1,6 @@
+# Staging directories produced by makepkg.
+src/
+pkg/
+
+# Built packages (also ignored at the repo root).
+*.pkg.tar.zst

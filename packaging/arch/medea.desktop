@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Medea
+GenericName=Media Player
+Comment=Stream your personal media library from S3
+Exec=/usr/bin/medea
+Icon=medea
+Terminal=false
+Categories=AudioVideo;Video;Player;
+Keywords=video;movie;series;anime;player;streaming;s3;
+StartupWMClass=com.personal.medea
+StartupNotify=true

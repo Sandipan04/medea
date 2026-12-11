@@ -287,7 +287,7 @@ class _SetupScreenState extends State<SetupScreen> {
                     _buildTextField(
                       controller: _endpointController,
                       label: 'Endpoint URL',
-                      hint: 'https://my-oci-s3.duckdns.org',
+                      hint: 'https://s3.example.com',
                       keyboardType: TextInputType.url,
                       enabled: !busy,
                       validator: _validateEndpoint,
