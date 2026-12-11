@@ -190,10 +190,10 @@ cd ~/My_Codes/medea/packaging/arch
 makepkg -f
 ```
 
-This produces `medea-1.0.0-1-x86_64.pkg.tar.zst`, installable with:
+This produces `medea-1.1.0-1-x86_64.pkg.tar.zst`, installable with:
 
 ```fish
-sudo pacman -U medea-1.0.0-1-x86_64.pkg.tar.zst
+sudo pacman -U medea-1.1.0-1-x86_64.pkg.tar.zst
 ```
 
 `PKGBUILD.aur-bin` is a ready-to-publish AUR template for `medea-bin`; fill in
@@ -214,14 +214,16 @@ Artifacts land in `dist/`:
 
 ```
 dist/
-├── medea-v1.0.0-linux-x86_64.tar.gz
-├── medea-1.0.0-1-x86_64.pkg.tar.zst
-├── medea-v1.0.0-android-arm64.apk
-├── medea-v1.0.0-android-universal.apk
+├── medea-v1.1.0-linux-x86_64.tar.gz
+├── medea-1.1.0-1-x86_64.pkg.tar.zst
+├── medea-v1.1.0-android-arm64.apk
+├── medea-v1.1.0-android-universal.apk
 └── SHA256SUMS.txt
 ```
 
-Upload these to the GitHub release tagged `v1.0.0`.
+Upload these to the GitHub release tagged `v1.1.0`. The script reads `pkgver`
+and `pkgrel` directly from `packaging/arch/PKGBUILD`, so bumping it there (and
+in `app/pubspec.yaml`) is all that is required for the next release.
 
 ---
 

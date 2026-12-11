@@ -11,14 +11,14 @@
 #        medea-v${pkgver}-linux-x86_64.tar.gz
 #      to https://github.com/YOUR_GITHUB_USER/medea/releases/tag/v${pkgver}
 #   3. Download that tarball and compute its checksum:
-#        sha256sum medea-v1.0.0-linux-x86_64.tar.gz
+#        sha256sum medea-v1.1.0-linux-x86_64.tar.gz
 #   4. Replace the 'SKIP' below with that hash, then bump pkgrel.
 #
 # Run `updpkgsums` to refresh the checksum automatically once the tarball is
 # reachable.
 
 pkgname=medea-bin
-pkgver=1.0.0
+pkgver=1.1.0
 pkgrel=1
 pkgdesc="Personal S3-backed media player for movies, series and anime (binary release)"
 arch=('x86_64')

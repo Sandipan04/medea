@@ -261,6 +261,7 @@ class _MedeaShellState extends State<MedeaShell> {
           target: target,
           s3: widget.s3,
           progressController: _progressController,
+          openSubtitlesApiKey: widget.config.openSubtitlesApiKey,
         ),
       ),
     );

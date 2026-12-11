@@ -31,6 +31,7 @@ class _SetupScreenState extends State<SetupScreen> {
   final _accessKeyController = TextEditingController();
   final _secretController = TextEditingController();
   final _tmdbController = TextEditingController();
+  final _openSubtitlesController = TextEditingController();
 
   late final ConfigRepository _repository;
 
@@ -56,6 +57,7 @@ class _SetupScreenState extends State<SetupScreen> {
     _accessKeyController.dispose();
     _secretController.dispose();
     _tmdbController.dispose();
+    _openSubtitlesController.dispose();
     super.dispose();
   }
 
@@ -72,6 +74,7 @@ class _SetupScreenState extends State<SetupScreen> {
         _accessKeyController.text = config.accessKeyId;
         _secretController.text = config.secretAccessKey;
         _tmdbController.text = config.tmdbReadToken ?? '';
+        _openSubtitlesController.text = config.openSubtitlesApiKey ?? '';
       });
     } on ConfigStorageException catch (error) {
       if (!mounted) {
@@ -83,6 +86,7 @@ class _SetupScreenState extends State<SetupScreen> {
 
   S3Config _configFromForm() {
     final token = _tmdbController.text.trim();
+    final openSubtitlesKey = _openSubtitlesController.text.trim();
     return S3Config(
       endpoint: _endpointController.text,
       bucket: _bucketController.text.trim(),
@@ -90,6 +94,7 @@ class _SetupScreenState extends State<SetupScreen> {
       accessKeyId: _accessKeyController.text.trim(),
       secretAccessKey: _secretController.text,
       tmdbReadToken: token.isEmpty ? null : token,
+      openSubtitlesApiKey: openSubtitlesKey.isEmpty ? null : openSubtitlesKey,
     );
   }
 
@@ -350,6 +355,15 @@ class _SetupScreenState extends State<SetupScreen> {
                       label: 'TMDB Read Token (optional)',
                       enabled: !busy,
                     ),
+                    const SizedBox(height: 14),
+                    _buildTextField(
+                      controller: _openSubtitlesController,
+                      label: 'OpenSubtitles API Key (optional)',
+                      enabled: !busy,
+                      helperText:
+                          'Optional — free key from opensubtitles.com/consumers '
+                          'for in-app subtitle downloads',
+                    ),
                     const SizedBox(height: 20),
                     _buildActions(busy),
                     if (_loadError != null) ...[
@@ -417,6 +431,7 @@ class _SetupScreenState extends State<SetupScreen> {
     required TextEditingController controller,
     required String label,
     String? hint,
+    String? helperText,
     TextInputType? keyboardType,
     bool obscure = false,
     Widget? suffixIcon,
@@ -434,6 +449,8 @@ class _SetupScreenState extends State<SetupScreen> {
       decoration: InputDecoration(
         labelText: label,
         hintText: hint,
+        helperText: helperText,
+        helperMaxLines: 2,
         suffixIcon: suffixIcon,
         border: const OutlineInputBorder(),
       ),

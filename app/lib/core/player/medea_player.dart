@@ -114,6 +114,17 @@ class MedeaPlayer {
     );
   }
 
+  /// Loads a subtitle file already present on the local filesystem.
+  Future<void> selectLocalSubtitle({
+    required String path,
+    required String label,
+    required String lang,
+  }) {
+    return _player.setSubtitleTrack(
+      SubtitleTrack.uri(path, title: label, language: lang),
+    );
+  }
+
   /// Releases the underlying player and its resources.
   Future<void> dispose() => _player.dispose();
 

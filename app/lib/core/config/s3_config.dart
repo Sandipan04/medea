@@ -12,6 +12,7 @@ class S3Config {
     required this.accessKeyId,
     required this.secretAccessKey,
     this.tmdbReadToken,
+    this.openSubtitlesApiKey,
   }) : endpoint = normalizeEndpoint(endpoint);
 
   /// Default region used by Garage deployments.
@@ -36,6 +37,10 @@ class S3Config {
 
   /// Optional TMDB read token, reserved for Phase 2.
   final String? tmdbReadToken;
+
+  /// Optional OpenSubtitles REST API key, used for in-app subtitle downloads.
+  /// Free keys are available from opensubtitles.com/consumers.
+  final String? openSubtitlesApiKey;
 
   /// Whether this configuration is complete enough to attempt a connection.
   bool get isValid {
@@ -65,11 +70,13 @@ class S3Config {
       'accessKeyId': accessKeyId,
       'secretAccessKey': secretAccessKey,
       'tmdbReadToken': tmdbReadToken,
+      'openSubtitlesApiKey': openSubtitlesApiKey,
     };
   }
 
   factory S3Config.fromJson(Map<String, dynamic> json) {
     final token = json['tmdbReadToken'] as String?;
+    final openSubtitlesKey = json['openSubtitlesApiKey'] as String?;
     return S3Config(
       endpoint: json['endpoint'] as String? ?? '',
       bucket: json['bucket'] as String? ?? '',
@@ -77,6 +84,10 @@ class S3Config {
       accessKeyId: json['accessKeyId'] as String? ?? '',
       secretAccessKey: json['secretAccessKey'] as String? ?? '',
       tmdbReadToken: (token == null || token.isEmpty) ? null : token,
+      openSubtitlesApiKey: (openSubtitlesKey == null ||
+              openSubtitlesKey.isEmpty)
+          ? null
+          : openSubtitlesKey,
     );
   }
 
@@ -87,6 +98,7 @@ class S3Config {
     String? accessKeyId,
     String? secretAccessKey,
     String? tmdbReadToken,
+    String? openSubtitlesApiKey,
   }) {
     return S3Config(
       endpoint: endpoint ?? this.endpoint,
@@ -95,6 +107,7 @@ class S3Config {
       accessKeyId: accessKeyId ?? this.accessKeyId,
       secretAccessKey: secretAccessKey ?? this.secretAccessKey,
       tmdbReadToken: tmdbReadToken ?? this.tmdbReadToken,
+      openSubtitlesApiKey: openSubtitlesApiKey ?? this.openSubtitlesApiKey,
     );
   }
 
@@ -102,6 +115,8 @@ class S3Config {
   String toString() {
     return 'S3Config(endpoint: $endpoint, bucket: $bucket, region: $region, '
         'accessKeyId: $accessKeyId, secretAccessKey: ***, '
-        'tmdbReadToken: ${tmdbReadToken == null ? 'null' : '***'})';
+        'tmdbReadToken: ${tmdbReadToken == null ? 'null' : '***'}, '
+        'openSubtitlesApiKey: '
+        '${openSubtitlesApiKey == null ? 'null' : '***'})';
   }
 }

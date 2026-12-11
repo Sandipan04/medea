@@ -12,10 +12,10 @@
 #   cd ~/My_Codes/medea/packaging/arch; and makepkg -f
 #
 # The resulting package is written to the current directory as
-# medea-1.0.0-1-x86_64.pkg.tar.zst.
+# medea-1.1.0-1-x86_64.pkg.tar.zst.
 
 pkgname=medea
-pkgver=1.0.0
+pkgver=1.1.0
 pkgrel=1
 pkgdesc="Personal S3-backed media player for movies, series and anime"
 arch=('x86_64')

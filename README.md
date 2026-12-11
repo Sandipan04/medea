@@ -1,4 +1,12 @@
-# Medea
+<p align="center">
+  <img src="docs/medea-logo.png" width="128" alt="Medea logo" />
+</p>
+
+<h1 align="center">Medea</h1>
+
+<p align="center"><em>Your media library, minus the heavy server.</em></p>
+
+---
 
 **Medea** is a personal, self-hosted streaming client for your own movie, series
 and anime library. Your media lives in an S3-compatible bucket (Garage is the
@@ -10,7 +18,28 @@ pair of S3 keys, and a fast native player.
 
 ---
 
-## Why Medea
+## Why Medea?
+
+Free-tier cloud VMs — like Oracle Cloud's 1 GB-RAM `E2.1.Micro` — are an
+excellent deal: generous block storage, a healthy bandwidth allowance, and a
+public IP for the price of a signup. What they are *not* good at is running a
+full media server. Jellyfin and Emby want to transcode, index, and hold a
+database in memory; on 1 GB of RAM they swap, stutter, or fall over the moment
+a second stream starts.
+
+Medea sidesteps the problem entirely. The cloud only ever stores bytes — a
+bucket of media, two small JSON documents, and nothing else. All the
+intelligence moves to the client: a lightweight native `libmpv` player that
+decodes on your phone or desktop, where the CPU and GPU actually live. The
+server stays a dumb S3 endpoint; the device does the heavy lifting.
+
+The result is a library that fits comfortably on the smallest free VM you can
+rent, streams without server-side transcoding, and plays every format `mpv`
+handles — `.mkv`, styled `.ass` typesetting, multiple audio tracks and all.
+
+---
+
+## Features
 
 - **Native `.mkv` + `.ass` playback.** Playback is handled by `libmpv`
   (`media_kit`), so `Matroska` containers, embedded/external `ASS`/`SRT`/`VTT`
@@ -31,6 +60,13 @@ pair of S3 keys, and a fast native player.
 - **Low RAM footprint.** Lazy `ListView`/`GridView` builders, a global 50 MB
   image cache, `cacheWidth`-scaled posters, a bounded `libmpv` demuxer cache
   (64 MiB) and hardware decoding configured for `vaapi-copy` on Linux.
+- **VLC-style playback controls.** On Android the volume gesture drives the
+  **global media volume** and stays in sync with the hardware buttons; the
+  player can be toggled between **auto-rotate, landscape lock and portrait
+  lock** on the fly.
+- **In-app subtitles.** Search and download subtitles from **OpenSubtitles**
+  without leaving the player, or load a local `.srt`/`.ass`/`.ssa`/`.vtt` file
+  directly into the running video.
 
 ---
 
@@ -38,21 +74,21 @@ pair of S3 keys, and a fast native player.
 
 ### Android
 
-1. Download **`medea-v1.0.0-android-arm64.apk`** from the
+1. Download **`medea-v1.1.0-android-arm64.apk`** from the
    [Releases](https://github.com/YOUR_GITHUB_USER/medea/releases) page.
 2. Tap the downloaded file to install. If prompted, allow **Install unknown
    apps** for your browser/file manager.
 3. No ADB, USB debugging, or root is required.
 
 > The arm64 APK covers virtually all modern phones and tablets. If your device
-> is unusual, use `medea-v1.0.0-android-universal.apk` instead.
+> is unusual, use `medea-v1.1.0-android-universal.apk` instead.
 
 ### Arch Linux
 
 Install the prebuilt package:
 
 ```fish
-sudo pacman -U medea-1.0.0-1-x86_64.pkg.tar.zst
+sudo pacman -U medea-1.1.0-1-x86_64.pkg.tar.zst
 ```
 
 Then launch **Medea** from your application menu, or run `medea` in a terminal.
@@ -60,8 +96,8 @@ Then launch **Medea** from your application menu, or run `medea` in a terminal.
 **Portable tarball (any Linux, non-pacman):**
 
 ```fish
-tar -xzf medea-v1.0.0-linux-x86_64.tar.gz
-cd medea-v1.0.0-linux-x86_64
+tar -xzf medea-v1.1.0-linux-x86_64.tar.gz
+cd medea-v1.1.0-linux-x86_64
 sudo ./install.sh
 ```
 
@@ -87,6 +123,7 @@ On first launch Medea shows a setup screen. Fill in:
 | **Access Key ID** | Your S3 key id. |
 | **Secret Access Key** | Your S3 secret (obscured). Stored via `flutter_secure_storage`. |
 | **TMDB Read Token** *(optional)* | Enables metadata and artwork lookups while uploading. |
+| **OpenSubtitles API Key** *(optional)* | Free key from opensubtitles.com/consumers; enables in-app subtitle downloads. |
 
 Press **Test Connection** (it performs a `PUT` → `GET` → presigned URL →
 `DELETE` round-trip), then **Save**. Settings are stored in the platform secure

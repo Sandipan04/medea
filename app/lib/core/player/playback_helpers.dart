@@ -67,6 +67,8 @@ PlaybackTarget? playbackTargetForEpisode(MediaItem item, EpisodeItem episode) {
     subtitle: '${episodeCode(episode)} — ${episode.title}',
     storageKey: episode.storageKey,
     externalSubtitles: episode.subtitles,
+    season: episode.seasonNumber,
+    episode: episode.episodeNumber,
   );
 }
 

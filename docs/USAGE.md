@@ -80,6 +80,44 @@ A brief on-screen badge confirms each gesture (`-10s`, `+10s`, `Volume 42%`,
 **application** brightness, not the system slider, and resets when you leave the
 player.
 
+On Android, the right-half volume gesture drives the **global media volume**
+(0–100%) rather than an app-internal level: the on-screen badge stays in sync
+with the hardware volume buttons, and Android's own volume slider is suppressed
+while you drag so only Medea's translucent HUD is shown. The internal player
+volume is pinned to 100% so the system level is the single attenuation stage and
+audio is never double-attenuated.
+
+### Orientation & rotation lock (mobile)
+
+The overlay's **orientation button** cycles through three modes and flashes a
+badge as it changes:
+
+| Mode | Icon | Behaviour |
+| --- | --- | --- |
+| **Auto Rotate** | `screen_rotation` | Follow the device sensors (all orientations). |
+| **Landscape Locked** | `stay_current_landscape` | Pin to landscape left/right. |
+| **Portrait Locked** | `stay_current_portrait` | Pin to portrait up. |
+
+The player no longer forces landscape on launch; it starts in **Auto Rotate**.
+Leaving the player restores free orientation and edge-to-edge system UI.
+
+### Subtitles (download & local files)
+
+Open the **Subtitles** picker in the player overlay for two VLC-style actions:
+
+- **Load subtitle file…** — pick a local `.srt`, `.ass`, `.ssa` or `.vtt` file;
+it loads into the running video immediately.
+- **Download subtitles…** — search **OpenSubtitles** from inside the player.
+  The dialog is pre-filled with the title (and season/episode for series), lets
+you choose a language (`en`, `hi`, `bn`, `ja`, `es`, `fr`), and shows results
+  with filename, language, download count and a **HI** (hearing-impaired) badge.
+  Tapping a result downloads it into a per-title cache folder under the app's
+  support directory and loads it into the player.
+
+Downloading requires a free **OpenSubtitles API key**, entered in Settings
+(*OpenSubtitles API Key*, `opensubtitles.com/consumers`). If the key is blank,
+Medea explains where to add one instead of failing silently.
+
 ---
 
 ## Resume & cross-device progress
@@ -136,7 +174,7 @@ On Linux, file selection uses native pickers via `file_picker`; install
 ## Settings
 
 The Setup/Settings screen shows the same fields as first-run setup. You can view
-and change the endpoint, bucket, region, keys and TMDB token, run **Test
-Connection**, and save. Saved credentials live in the platform secure store
-(`flutter_secure_storage`); on Linux this needs `gnome-keyring` or KWallet via
-`libsecret`.
+and change the endpoint, bucket, region, keys, TMDB token and OpenSubtitles API
+key, run **Test Connection**, and save. Saved credentials live in the platform
+secure store (`flutter_secure_storage`); on Linux this needs `gnome-keyring` or
+KWallet via `libsecret`.

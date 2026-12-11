@@ -1,12 +1,15 @@
 #!/usr/bin/env fish
-# One-command release builder for Medea v1.0.0.
+# One-command release builder for Medea.
 #
 # Produces, under dist/:
-#   medea-v1.0.0-linux-x86_64.tar.gz          (portable bundle)
-#   medea-1.0.0-1-x86_64.pkg.tar.zst          (Arch package)
-#   medea-v1.0.0-android-arm64.apk            (arm64-v8a APK)
-#   medea-v1.0.0-android-universal.apk        (universal APK)
-#   SHA256SUMS.txt                            (checksums for all of the above)
+#   medea-v<pkgver>-linux-x86_64.tar.gz          (portable bundle)
+#   medea-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst   (Arch package)
+#   medea-v<pkgver>-android-arm64.apk            (arm64-v8a APK)
+#   medea-v<pkgver>-android-universal.apk        (universal APK)
+#   SHA256SUMS.txt                               (checksums for all of the above)
+#
+# The version is parsed from packaging/arch/PKGBUILD, so bumping pkgver there
+# (and in app/pubspec.yaml) is all that is needed to cut a new release.
 #
 # Prerequisites:
 #   * Flutter on PATH (development/flutter/bin).
@@ -16,8 +19,6 @@
 # Run from anywhere:
 #   ./packaging/build_release.fish
 
-set -l pkgver 1.0.0
-set -l pkgrel 1
 set -l arch x86_64
 
 set -l script_dir (realpath (dirname (status --current-filename)))
@@ -25,6 +26,22 @@ set -l root (realpath $script_dir/..)
 set -l app_dir $root/app
 set -l dist $root/dist
 set -l arch_dir $root/packaging/arch
+
+# Single source of truth: parse the version from the Arch PKGBUILD.
+set -l pkgbuild $arch_dir/PKGBUILD
+if not test -f $pkgbuild
+    echo "error: PKGBUILD not found: $pkgbuild" >&2
+    exit 1
+end
+set -l pkgver (grep -E '^pkgver=' $pkgbuild | head -n1 | string replace 'pkgver=' '')
+set -l pkgrel (grep -E '^pkgrel=' $pkgbuild | head -n1 | string replace 'pkgrel=' '')
+if test -z "$pkgver"
+    echo "error: could not parse pkgver from $pkgbuild" >&2
+    exit 1
+end
+if test -z "$pkgrel"
+    set pkgrel 1
+end
 
 echo "==> Medea release v$pkgver ($arch)"
 echo "    repo: $root"

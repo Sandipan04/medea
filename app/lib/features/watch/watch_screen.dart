@@ -1,18 +1,28 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:screen_brightness/screen_brightness.dart';
+import 'package:volume_controller/volume_controller.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../../core/catalog/catalog_models.dart' as catalog;
 import '../../core/catalog/progress_controller.dart';
+import '../../core/metadata/opensubtitles_client.dart';
 import '../../core/player/medea_player.dart';
 import '../../core/player/playback_target.dart';
 import '../../core/s3/s3_client.dart';
+
+/// Orientation behaviour chosen from the player overlay.
+///
+/// `auto` follows the device sensors, while `landscape` and `portrait` pin the
+/// screen to the corresponding orientation.
+enum _OrientationMode { auto, landscape, portrait }
 
 /// Distraction-free theatre player for a single [PlaybackTarget].
 ///
@@ -25,11 +35,15 @@ class WatchScreen extends StatefulWidget {
     required this.target,
     required this.s3,
     required this.progressController,
+    this.openSubtitlesApiKey,
   });
 
   final PlaybackTarget target;
   final S3Client s3;
   final ProgressController progressController;
+
+  /// Optional OpenSubtitles API key enabling in-app subtitle downloads.
+  final String? openSubtitlesApiKey;
 
   @override
   State<WatchScreen> createState() => _WatchScreenState();
@@ -68,6 +82,8 @@ class _WatchScreenState extends State<WatchScreen> {
   bool _volumeDragging = false;
   bool _brightnessDragging = false;
   double _brightness = 0.5;
+  StreamSubscription<double>? _systemVolumeSub;
+  _OrientationMode _orientationMode = _OrientationMode.auto;
 
   bool _seekDragging = false;
   Duration _dragStartPosition = Duration.zero;
@@ -91,6 +107,7 @@ class _WatchScreenState extends State<WatchScreen> {
     _applyMobileChrome();
     if (_isMobile) {
       unawaited(_primeBrightness());
+      unawaited(_initMobileAudio());
     }
     unawaited(_startPlayback());
   }
@@ -127,20 +144,135 @@ class _WatchScreenState extends State<WatchScreen> {
     }
   }
 
-  /// Locks to landscape and hides system bars for immersive mobile playback.
+  /// Prepares mobile audio: the internal mpv volume is pinned to unity so the
+  /// system media volume is the only attenuation stage, and the global volume is
+  /// mirrored into `_volume` for the HUD and bottom bar.
+  Future<void> _initMobileAudio() async {
+    try {
+      // Hide Android's native volume slider; the VLC-style HUD replaces it.
+      VolumeController.instance.showSystemUI = false;
+      final current = await VolumeController.instance.getVolume();
+      if (!_disposed) {
+        final percent = (current * 100).clamp(0.0, 100.0).toDouble();
+        _volume.value = percent;
+        _muted = percent <= 0;
+        _volumeBeforeMute = percent <= 0 ? 100 : percent;
+      }
+    } catch (_) {
+      // Platform channel unavailable (desktop / tests): keep the default.
+    }
+
+    // Keep the HUD in sync when hardware volume buttons are pressed.
+    try {
+      _systemVolumeSub = VolumeController.instance.addListener((value) {
+        if (_disposed) {
+          return;
+        }
+        final percent = (value * 100).clamp(0.0, 100.0).toDouble();
+        _volume.value = percent;
+        _muted = percent <= 0;
+        if (percent > 0) {
+          _volumeBeforeMute = percent;
+        }
+      }, fetchInitialVolume: true);
+    } catch (_) {
+      // Channel unavailable; ignore.
+    }
+
+    // Pin mpv to 100% so system volume is not applied twice.
+    try {
+      await _player.setVolume(100.0);
+    } catch (_) {
+      // Ignore; playback still works at the default level.
+    }
+  }
+
+  /// Sets the effective output volume to [percent] (0..100).
+  ///
+  /// On mobile this drives the global media volume via `volume_controller`;
+  /// elsewhere it drives the mpv volume directly.
+  Future<void> _setVolumePercent(double percent) async {
+    final clamped = percent.clamp(0.0, 100.0).toDouble();
+    _volume.value = clamped;
+    _muted = clamped <= 0;
+    if (clamped > 0) {
+      _volumeBeforeMute = clamped;
+    }
+    if (_isMobile) {
+      try {
+        VolumeController.instance.showSystemUI = false;
+        await VolumeController.instance.setVolume(clamped / 100);
+      } catch (_) {
+        // Channel unavailable; ignore.
+      }
+    } else {
+      await _player.setVolume(clamped);
+    }
+  }
+
+  /// Applies the current orientation mode and immersive system UI for mobile
+  /// playback. Orientation is no longer forced to landscape here; the user can
+  /// cycle it from the overlay (auto → landscape → portrait).
   void _applyMobileChrome() {
     if (!_isMobile) {
       return;
     }
-    unawaited(
-      SystemChrome.setPreferredOrientations(<DeviceOrientation>[
-        DeviceOrientation.landscapeLeft,
-        DeviceOrientation.landscapeRight,
-      ]),
-    );
+    _applyOrientationMode(_orientationMode);
     unawaited(
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky),
     );
+  }
+
+  /// Applies [mode] via `SystemChrome.setPreferredOrientations`.
+  void _applyOrientationMode(_OrientationMode mode) {
+    final orientations = switch (mode) {
+      _OrientationMode.auto => DeviceOrientation.values,
+      _OrientationMode.landscape => <DeviceOrientation>[
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ],
+      _OrientationMode.portrait => <DeviceOrientation>[
+        DeviceOrientation.portraitUp,
+      ],
+    };
+    unawaited(SystemChrome.setPreferredOrientations(orientations));
+  }
+
+  /// Cycles Auto → Landscape → Portrait → Auto and flashes a VLC-style badge.
+  void _cycleOrientation() {
+    if (!_isMobile) {
+      return;
+    }
+    final next = switch (_orientationMode) {
+      _OrientationMode.auto => _OrientationMode.landscape,
+      _OrientationMode.landscape => _OrientationMode.portrait,
+      _OrientationMode.portrait => _OrientationMode.auto,
+    };
+    setState(() => _orientationMode = next);
+    _applyOrientationMode(next);
+    _flashFeedback(
+      _GestureFeedback(
+        _orientationLabel(next),
+        Alignment.center,
+        _orientationIcon(next),
+      ),
+    );
+  }
+
+  static IconData _orientationIcon(_OrientationMode mode) {
+    return switch (mode) {
+      _OrientationMode.auto => Icons.screen_rotation,
+      _OrientationMode.landscape => Icons.stay_current_landscape,
+      _OrientationMode.portrait => Icons.stay_current_portrait,
+    };
+  }
+
+  static String _orientationLabel(_OrientationMode mode) {
+    return switch (mode) {
+      _OrientationMode.auto => 'Auto Rotate',
+      _OrientationMode.landscape => 'Landscape Locked',
+      _OrientationMode.portrait => 'Portrait Locked',
+    };
   }
 
   /// Restores free orientation and edge-to-edge UI when leaving the player.
@@ -171,7 +303,12 @@ class _WatchScreenState extends State<WatchScreen> {
     );
     _subscriptions.add(
       _player.volume.listen((value) {
-        if (!_disposed) {
+        if (_disposed) {
+          return;
+        }
+        // On mobile the HUD reflects global media volume, not the (pinned)
+        // mpv volume, so ignore the player's own volume stream there.
+        if (!_isMobile) {
           _volume.value = value;
         }
       }),
@@ -347,12 +484,11 @@ class _WatchScreenState extends State<WatchScreen> {
     if (!_volumeDragging) {
       return;
     }
-    final next = (_player.state.volume - details.delta.dy / height * 100)
+    final current = _isMobile ? _volume.value : _player.state.volume;
+    final next = (current - details.delta.dy / height * 100)
         .clamp(0.0, 100.0)
         .toDouble();
-    _muted = next <= 0;
-    _volume.value = next;
-    unawaited(_player.setVolume(next));
+    unawaited(_setVolumePercent(next));
     _flashFeedback(
       _GestureFeedback(
         'Volume ${next.round()}%',
@@ -594,25 +730,20 @@ class _WatchScreenState extends State<WatchScreen> {
   }
 
   void _changeVolume(double delta) {
-    final current = _player.state.volume;
+    final current = _isMobile ? _volume.value : _player.state.volume;
     final next = (current + delta).clamp(0.0, 100.0);
-    if (next > 0) {
-      _muted = false;
-    }
-    unawaited(_player.setVolume(next));
+    unawaited(_setVolumePercent(next));
   }
 
   void _toggleMute() {
     if (_muted) {
-      _muted = false;
       unawaited(
-        _player.setVolume(_volumeBeforeMute <= 0 ? 100 : _volumeBeforeMute),
+        _setVolumePercent(_volumeBeforeMute <= 0 ? 100 : _volumeBeforeMute),
       );
     } else {
-      final current = _player.state.volume;
+      final current = _isMobile ? _volume.value : _player.state.volume;
       _volumeBeforeMute = current <= 0 ? 100 : current;
-      _muted = true;
-      unawaited(_player.setVolume(0));
+      unawaited(_setVolumePercent(0));
     }
   }
 
@@ -726,6 +857,23 @@ class _WatchScreenState extends State<WatchScreen> {
                 ),
               if (embedded.isEmpty && externals.isEmpty)
                 const ListTile(title: Text('No subtitles available')),
+              const Divider(height: 1),
+              ListTile(
+                leading: const Icon(Icons.folder_open),
+                title: const Text('Load subtitle file…'),
+                onTap: () {
+                  Navigator.of(sheetContext).pop();
+                  unawaited(_pickSubtitleFile());
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.cloud_download_outlined),
+                title: const Text('Download subtitles…'),
+                onTap: () {
+                  Navigator.of(sheetContext).pop();
+                  unawaited(_downloadSubtitles());
+                },
+              ),
             ],
           ),
         );
@@ -758,6 +906,170 @@ class _WatchScreenState extends State<WatchScreen> {
   }
 
   // ---------------------------------------------------------------------------
+  // Subtitle file / download (VLC-style)
+  // ---------------------------------------------------------------------------
+
+  static const List<String> _subtitleExtensions = <String>[
+    'srt',
+    'ass',
+    'ssa',
+    'vtt',
+  ];
+
+  /// Opens a subtitle-filtered file picker and loads the choice immediately.
+  Future<void> _pickSubtitleFile() async {
+    try {
+      final file = await FilePicker.pickFile(
+        dialogTitle: 'Select a subtitle file',
+        type: FileType.custom,
+        allowedExtensions: _subtitleExtensions,
+      );
+      final path = file?.path;
+      if (path == null) {
+        return;
+      }
+      await _player.selectLocalSubtitle(
+        path: path,
+        label: file!.name,
+        lang: _guessSubtitleLanguage(file.name),
+      );
+      _flashFeedback(
+        const _GestureFeedback(
+          'Subtitle loaded',
+          Alignment.center,
+          Icons.subtitles,
+        ),
+      );
+    } catch (error) {
+      _showSnack('Could not load the subtitle file: $error');
+    }
+  }
+
+  /// Opens the OpenSubtitles search dialog, downloads the chosen result into
+  /// app storage, and loads it into the player.
+  Future<void> _downloadSubtitles() async {
+    final key = widget.openSubtitlesApiKey?.trim() ?? '';
+    if (key.isEmpty) {
+      await _showMissingKeyDialog();
+      return;
+    }
+
+    final picked = await showDialog<RemoteSubtitleResult>(
+      context: context,
+      barrierColor: Colors.black54,
+      builder: (dialogContext) => _SubtitleSearchDialog(
+        apiKey: key,
+        initialQuery: widget.target.title,
+        season: widget.target.season,
+        episode: widget.target.episode,
+      ),
+    );
+    if (picked == null || !mounted) {
+      return;
+    }
+    await _downloadAndLoad(picked, key);
+  }
+
+  Future<void> _downloadAndLoad(
+    RemoteSubtitleResult result,
+    String apiKey,
+  ) async {
+    final client = OpenSubtitlesClient(apiKey: apiKey);
+    try {
+      final support = await getApplicationSupportDirectory();
+      final folder = Directory(
+        '${support.path}/medea/subtitles/${widget.target.itemId}',
+      );
+      if (!await folder.exists()) {
+        await folder.create(recursive: true);
+      }
+      final extension = _subtitleExtension(result.fileName);
+      final savePath = '${folder.path}/${result.fileId}.$extension';
+      await client.downloadSubtitle(
+        fileId: result.fileId,
+        savePath: savePath,
+      );
+      if (!mounted) {
+        return;
+      }
+      await _player.selectLocalSubtitle(
+        path: savePath,
+        label: result.fileName,
+        lang: result.language,
+      );
+      _flashFeedback(
+        const _GestureFeedback(
+          'Subtitle downloaded',
+          Alignment.center,
+          Icons.cloud_done_outlined,
+        ),
+      );
+    } on OpenSubtitlesException catch (error) {
+      _showSnack(error.message);
+    } catch (error) {
+      _showSnack('Could not download subtitles: $error');
+    } finally {
+      client.dispose();
+    }
+  }
+
+  Future<void> _showMissingKeyDialog() async {
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: const Color(0xFF15151C),
+        title: const Text('Subtitle downloads need a key'),
+        content: const Text(
+          'In-app subtitle downloads use OpenSubtitles. Add a free API key '
+          'from opensubtitles.com/consumers under Settings \u2192 '
+          'OpenSubtitles API Key, then try again.',
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('Got it'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showSnack(String message) {
+    if (!mounted) {
+      return;
+    }
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  static String _subtitleExtension(String fileName) {
+    final lower = fileName.toLowerCase();
+    if (lower.endsWith('.ass')) {
+      return 'ass';
+    }
+    if (lower.endsWith('.ssa')) {
+      return 'ssa';
+    }
+    if (lower.endsWith('.vtt')) {
+      return 'vtt';
+    }
+    return 'srt';
+  }
+
+  /// Best-effort language guess from a subtitle file name.
+  static String _guessSubtitleLanguage(String fileName) {
+    final lower = fileName.toLowerCase();
+    const codes = <String>['en', 'hi', 'bn', 'ja', 'es', 'fr'];
+    for (final code in codes) {
+      if (RegExp('[._-]$code(?:\\.|_|-|\\b)').hasMatch(lower)) {
+        return code;
+      }
+    }
+    return 'en';
+  }
+
+  // ---------------------------------------------------------------------------
   // Lifecycle
   // ---------------------------------------------------------------------------
 
@@ -766,6 +1078,16 @@ class _WatchScreenState extends State<WatchScreen> {
     _disposed = true;
     _controlsTimer?.cancel();
     _feedbackTimer?.cancel();
+    unawaited(_systemVolumeSub?.cancel() ?? Future<void>.value());
+    if (_isMobile) {
+      unawaited(VolumeController.instance.removeListener());
+      try {
+        // Restore Android's native volume slider for the rest of the app.
+        VolumeController.instance.showSystemUI = true;
+      } catch (_) {
+        // Channel unavailable; ignore.
+      }
+    }
     _restoreMobileChrome();
     if (_isMobile) {
       try {
@@ -927,6 +1249,12 @@ class _WatchScreenState extends State<WatchScreen> {
                   icon: const Icon(Icons.subtitles_outlined),
                   onPressed: _showSubtitlePicker,
                 ),
+                if (_isMobile)
+                  IconButton(
+                    tooltip: _orientationLabel(_orientationMode),
+                    icon: Icon(_orientationIcon(_orientationMode)),
+                    onPressed: _cycleOrientation,
+                  ),
                 _speedButton(),
                 if (Platform.isLinux)
                   IconButton(
@@ -1077,8 +1405,7 @@ class _WatchScreenState extends State<WatchScreen> {
                             value: _volume.value.clamp(0.0, 100.0),
                             max: 100,
                             onChanged: (value) {
-                              _muted = value <= 0;
-                              unawaited(_player.setVolume(value));
+                              unawaited(_setVolumePercent(value));
                             },
                           ),
                         ),
@@ -1199,4 +1526,304 @@ class _GestureFeedback {
   final String text;
   final Alignment alignment;
   final IconData icon;
+}
+
+/// Compact, dark VLC-style dialog for searching OpenSubtitles.
+///
+/// Returns the chosen [RemoteSubtitleResult] via `Navigator.pop` so the caller
+/// owns downloading and loading into the player.
+class _SubtitleSearchDialog extends StatefulWidget {
+  const _SubtitleSearchDialog({
+    required this.apiKey,
+    required this.initialQuery,
+    this.season,
+    this.episode,
+  });
+
+  final String apiKey;
+  final String initialQuery;
+  final int? season;
+  final int? episode;
+
+  @override
+  State<_SubtitleSearchDialog> createState() => _SubtitleSearchDialogState();
+}
+
+class _SubtitleSearchDialogState extends State<_SubtitleSearchDialog> {
+  static const List<String> _languages = <String>[
+    'en',
+    'hi',
+    'bn',
+    'ja',
+    'es',
+    'fr',
+  ];
+
+  static const Map<String, String> _languageNames = <String, String>{
+    'en': 'English',
+    'hi': 'Hindi',
+    'bn': 'Bengali',
+    'ja': 'Japanese',
+    'es': 'Spanish',
+    'fr': 'French',
+  };
+
+  late final OpenSubtitlesClient _client;
+  late final TextEditingController _query;
+  String _language = 'en';
+  bool _loading = false;
+  String? _error;
+  List<RemoteSubtitleResult> _results = const <RemoteSubtitleResult>[];
+
+  @override
+  void initState() {
+    super.initState();
+    _client = OpenSubtitlesClient(apiKey: widget.apiKey);
+    _query = TextEditingController(text: widget.initialQuery);
+  }
+
+  @override
+  void dispose() {
+    _client.dispose();
+    _query.dispose();
+    super.dispose();
+  }
+
+  Future<void> _search() async {
+    final query = _query.text.trim();
+    if (query.isEmpty || _loading) {
+      return;
+    }
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final results = await _client.searchSubtitles(
+        query: query,
+        language: _language,
+        season: widget.season,
+        episode: widget.episode,
+      );
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _results = results;
+        _loading = false;
+      });
+    } on OpenSubtitlesException catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _error = error.message;
+        _loading = false;
+      });
+    } catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _error = 'Search failed: $error';
+        _loading = false;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final episodeCode = (widget.season != null && widget.episode != null)
+        ? 'S${widget.season!.toString().padLeft(2, '0')} '
+              'E${widget.episode!.toString().padLeft(2, '0')}'
+        : null;
+
+    return Dialog(
+      backgroundColor: const Color(0xFF15151C),
+      insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      child: SizedBox(
+        width: 480,
+        height: 500,
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Row(
+                children: <Widget>[
+                  const Icon(Icons.cloud_download_outlined, size: 20),
+                  const SizedBox(width: 8),
+                  const Expanded(
+                    child: Text(
+                      'Download subtitles',
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  if (episodeCode != null)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 4),
+                      child: Text(
+                        episodeCode,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: Colors.white54,
+                        ),
+                      ),
+                    ),
+                  IconButton(
+                    tooltip: 'Close',
+                    icon: const Icon(Icons.close),
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                ],
+              ),
+              TextField(
+                controller: _query,
+                textInputAction: TextInputAction.search,
+                onSubmitted: (_) => _search(),
+                decoration: const InputDecoration(
+                  hintText: 'Movie or show title',
+                  isDense: true,
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: <Widget>[
+                  Expanded(
+                    child: DropdownButton<String>(
+                      value: _language,
+                      isExpanded: true,
+                      items: <DropdownMenuItem<String>>[
+                        for (final code in _languages)
+                          DropdownMenuItem<String>(
+                            value: code,
+                            child: Text('${_languageNames[code]} ($code)'),
+                          ),
+                      ],
+                      onChanged: _loading
+                          ? null
+                          : (value) {
+                              if (value != null) {
+                                setState(() => _language = value);
+                              }
+                            },
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  FilledButton.icon(
+                    onPressed: _loading ? null : _search,
+                    icon: _loading
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.search),
+                    label: const Text('Search'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Expanded(child: _buildResults()),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildResults() {
+    if (_loading) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    if (_error != null) {
+      return Center(
+        child: Text(
+          _error!,
+          textAlign: TextAlign.center,
+          style: const TextStyle(color: Colors.redAccent),
+        ),
+      );
+    }
+    if (_results.isEmpty) {
+      return const Center(
+        child: Padding(
+          padding: EdgeInsets.symmetric(horizontal: 16),
+          child: Text(
+            'Search to find subtitles for this title.',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: Colors.white54),
+          ),
+        ),
+      );
+    }
+
+    return ListView.separated(
+      itemCount: _results.length,
+      separatorBuilder: (_, index) => const Divider(height: 1),
+      itemBuilder: (context, index) {
+        final result = _results[index];
+        return InkWell(
+          onTap: () => Navigator.of(context).pop(result),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
+            child: Row(
+              children: <Widget>[
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        result.fileName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      const SizedBox(height: 4),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: <Widget>[
+                          _badge(result.language.toUpperCase()),
+                          Text(
+                            '${result.downloadCount} downloads',
+                            style: const TextStyle(
+                              fontSize: 11,
+                              color: Colors.white54,
+                            ),
+                          ),
+                          if (result.hearingImpaired) _badge('HI'),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                const Icon(Icons.download_rounded),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _badge(String text) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+      decoration: BoxDecoration(
+        color: Colors.white12,
+        borderRadius: BorderRadius.circular(4),
+      ),
+      child: Text(
+        text,
+        style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600),
+      ),
+    );
+  }
 }

@@ -16,6 +16,8 @@ class PlaybackTarget {
     this.subtitle,
     required this.storageKey,
     this.externalSubtitles = const <catalog.SubtitleTrack>[],
+    this.season,
+    this.episode,
   });
 
   /// Movie id or episode id, used as the progress key.
@@ -32,4 +34,10 @@ class PlaybackTarget {
 
   /// Sidecar subtitles that can be loaded from the bucket on demand.
   final List<catalog.SubtitleTrack> externalSubtitles;
+
+  /// Season number when the target is an episode, otherwise `null`.
+  final int? season;
+
+  /// Episode number when the target is an episode, otherwise `null`.
+  final int? episode;
 }
