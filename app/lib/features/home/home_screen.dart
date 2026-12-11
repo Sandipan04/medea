@@ -300,7 +300,9 @@ class _HeroSpotlight extends StatelessWidget {
                       ),
                     ],
                     const SizedBox(height: 20),
-                    Row(
+                    Wrap(
+                      spacing: 12,
+                      runSpacing: 12,
                       children: <Widget>[
                         FilledButton.icon(
                           onPressed: target == null
@@ -317,7 +319,6 @@ class _HeroSpotlight extends StatelessWidget {
                             ),
                           ),
                         ),
-                        const SizedBox(width: 12),
                         OutlinedButton.icon(
                           onPressed: () => onOpenItem(item),
                           icon: const Icon(Icons.info_outline_rounded),

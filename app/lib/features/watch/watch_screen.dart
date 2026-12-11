@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../../core/catalog/catalog_models.dart' as catalog;
 import '../../core/catalog/progress_controller.dart';
@@ -53,6 +54,14 @@ class _WatchScreenState extends State<WatchScreen> {
   final ValueNotifier<double> _volume = ValueNotifier<double>(100);
   final ValueNotifier<double> _rate = ValueNotifier<double>(1.0);
   final ValueNotifier<double?> _scrubMillis = ValueNotifier<double?>(null);
+  final ValueNotifier<bool> _controlsVisible = ValueNotifier<bool>(true);
+  final ValueNotifier<_GestureFeedback?> _feedback =
+      ValueNotifier<_GestureFeedback?>(null);
+
+  Timer? _controlsTimer;
+  Timer? _feedbackTimer;
+  Offset _lastDoubleTapLocal = Offset.zero;
+  bool _volumeDragging = false;
 
   Duration _lastProgressPosition = Duration.zero;
   bool _wasPlaying = false;
@@ -68,7 +77,44 @@ class _WatchScreenState extends State<WatchScreen> {
     _player = MedeaPlayer();
     _videoController = _player.controller;
     _bindStreams();
+    unawaited(_enableWakelock());
+    _applyMobileChrome();
     unawaited(_startPlayback());
+  }
+
+  bool get _isMobile => Platform.isAndroid || Platform.isIOS;
+
+  Future<void> _enableWakelock() async {
+    try {
+      await WakelockPlus.enable();
+    } catch (_) {
+      // No platform channel (desktop / widget tests): ignore.
+    }
+  }
+
+  /// Locks to landscape and hides system bars for immersive mobile playback.
+  void _applyMobileChrome() {
+    if (!_isMobile) {
+      return;
+    }
+    unawaited(
+      SystemChrome.setPreferredOrientations(<DeviceOrientation>[
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]),
+    );
+    unawaited(
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky),
+    );
+  }
+
+  /// Restores free orientation and edge-to-edge UI when leaving the player.
+  void _restoreMobileChrome() {
+    if (!_isMobile) {
+      return;
+    }
+    unawaited(SystemChrome.setPreferredOrientations(DeviceOrientation.values));
+    unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
   }
 
   void _bindStreams() {
@@ -165,7 +211,181 @@ class _WatchScreenState extends State<WatchScreen> {
     if (!playing && _wasPlaying) {
       unawaited(_syncProgress(force: true));
     }
+    if (playing) {
+      _scheduleControlsHide();
+    } else {
+      _controlsTimer?.cancel();
+      _controlsVisible.value = true;
+    }
     _wasPlaying = playing;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Overlay controls + touch gestures
+  // ---------------------------------------------------------------------------
+
+  void _toggleControls() {
+    final next = !_controlsVisible.value;
+    _controlsVisible.value = next;
+    if (next) {
+      _scheduleControlsHide();
+    } else {
+      _controlsTimer?.cancel();
+    }
+  }
+
+  /// Auto-hides the overlay 3.5s after interaction while playing.
+  void _scheduleControlsHide() {
+    _controlsTimer?.cancel();
+    if (!_playing.value) {
+      return;
+    }
+    _controlsTimer = Timer(const Duration(milliseconds: 3500), () {
+      if (_disposed) {
+        return;
+      }
+      if (_playing.value) {
+        _controlsVisible.value = false;
+      }
+    });
+  }
+
+  void _flashFeedback(_GestureFeedback feedback) {
+    _feedback.value = feedback;
+    _feedbackTimer?.cancel();
+    _feedbackTimer = Timer(const Duration(milliseconds: 800), () {
+      if (!_disposed) {
+        _feedback.value = null;
+      }
+    });
+  }
+
+  void _handleDoubleTap(double width) {
+    final dx = _lastDoubleTapLocal.dx;
+    if (dx < width / 3) {
+      _seekRelative(const Duration(seconds: -10));
+      _flashFeedback(
+        const _GestureFeedback('-10s', Alignment.centerLeft, Icons.replay_10),
+      );
+    } else if (dx > width * 2 / 3) {
+      _seekRelative(const Duration(seconds: 10));
+      _flashFeedback(
+        const _GestureFeedback('+10s', Alignment.centerRight, Icons.forward_10),
+      );
+    } else {
+      _togglePlay();
+    }
+  }
+
+  void _onVolumeDragStart(DragStartDetails details, double width) {
+    _volumeDragging = details.localPosition.dx >= width / 2;
+  }
+
+  void _onVolumeDragUpdate(DragUpdateDetails details, double height) {
+    if (!_volumeDragging || height <= 0) {
+      return;
+    }
+    final next = (_player.state.volume - details.delta.dy / height * 100)
+        .clamp(0.0, 100.0);
+    _muted = next <= 0;
+    _volume.value = next;
+    unawaited(_player.setVolume(next));
+    _flashFeedback(
+      _GestureFeedback(
+        'Volume ${next.round()}%',
+        Alignment.center,
+        next <= 0 ? Icons.volume_off : Icons.volume_up,
+      ),
+    );
+  }
+
+  void _onVolumeDragEnd() {
+    _volumeDragging = false;
+  }
+
+  Widget _controlsVisibility(Widget child) {
+    return ValueListenableBuilder<bool>(
+      valueListenable: _controlsVisible,
+      builder: (context, visible, _) {
+        return IgnorePointer(
+          ignoring: !visible,
+          child: AnimatedOpacity(
+            opacity: visible ? 1 : 0,
+            duration: const Duration(milliseconds: 200),
+            child: child,
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _gestureLayer() {
+    return Positioned.fill(
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final width = constraints.maxWidth;
+          final height = constraints.maxHeight;
+          return GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: _toggleControls,
+            onDoubleTapDown: (details) {
+              _lastDoubleTapLocal = details.localPosition;
+            },
+            onDoubleTap: () => _handleDoubleTap(width),
+            onVerticalDragStart: (details) =>
+                _onVolumeDragStart(details, width),
+            onVerticalDragUpdate: (details) =>
+                _onVolumeDragUpdate(details, height),
+            onVerticalDragEnd: (_) => _onVolumeDragEnd(),
+            child: const SizedBox.expand(),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _feedbackHud() {
+    return ValueListenableBuilder<_GestureFeedback?>(
+      valueListenable: _feedback,
+      builder: (context, feedback, _) {
+        if (feedback == null) {
+          return const SizedBox.shrink();
+        }
+        return IgnorePointer(
+          child: Align(
+            alignment: feedback.alignment,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 48),
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 18,
+                  vertical: 12,
+                ),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.6),
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Icon(feedback.icon, size: 20, color: Colors.white),
+                    const SizedBox(width: 6),
+                    Text(
+                      feedback.text,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
   }
 
   Future<void> _syncProgress({required bool force}) async {
@@ -374,6 +594,14 @@ class _WatchScreenState extends State<WatchScreen> {
   @override
   void dispose() {
     _disposed = true;
+    _controlsTimer?.cancel();
+    _feedbackTimer?.cancel();
+    _restoreMobileChrome();
+    try {
+      unawaited(WakelockPlus.disable().catchError((Object _) {}));
+    } catch (_) {
+      // Platform channel unavailable; ignore.
+    }
     final duration = _duration.value;
     if (duration.inSeconds > 0) {
       unawaited(
@@ -396,6 +624,8 @@ class _WatchScreenState extends State<WatchScreen> {
     _volume.dispose();
     _rate.dispose();
     _scrubMillis.dispose();
+    _controlsVisible.dispose();
+    _feedback.dispose();
     super.dispose();
   }
 
@@ -420,6 +650,8 @@ class _WatchScreenState extends State<WatchScreen> {
                 fit: BoxFit.contain,
                 fill: Colors.black,
               ),
+              _gestureLayer(),
+              _feedbackHud(),
               if (_errorMessage != null) _errorOverlay(),
               _topBar(context),
               _bottomBar(),
@@ -455,10 +687,11 @@ class _WatchScreenState extends State<WatchScreen> {
       top: 0,
       left: 0,
       right: 0,
-      child: DecoratedBox(
-        decoration: const BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topCenter,
+      child: _controlsVisibility(
+        DecoratedBox(
+          decoration: const BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
             end: Alignment.bottomCenter,
             colors: <Color>[Colors.black87, Colors.transparent],
           ),
@@ -522,6 +755,7 @@ class _WatchScreenState extends State<WatchScreen> {
             ),
           ),
         ),
+        ),
       ),
     );
   }
@@ -558,10 +792,11 @@ class _WatchScreenState extends State<WatchScreen> {
       bottom: 0,
       left: 0,
       right: 0,
-      child: DecoratedBox(
-        decoration: const BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.bottomCenter,
+      child: _controlsVisibility(
+        DecoratedBox(
+          decoration: const BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.bottomCenter,
             end: Alignment.topCenter,
             colors: <Color>[Colors.black87, Colors.transparent],
           ),
@@ -643,7 +878,6 @@ class _WatchScreenState extends State<WatchScreen> {
                               _seekRelative(const Duration(seconds: 5)),
                           icon: const Icon(Icons.forward_5),
                         ),
-                        const Spacer(),
                         IconButton(
                           tooltip: 'Mute',
                           onPressed: _toggleMute,
@@ -655,8 +889,7 @@ class _WatchScreenState extends State<WatchScreen> {
                                       : Icons.volume_up),
                           ),
                         ),
-                        SizedBox(
-                          width: 120,
+                        Expanded(
                           child: Slider(
                             value: _volume.value.clamp(0.0, 100.0),
                             max: 100,
@@ -673,6 +906,7 @@ class _WatchScreenState extends State<WatchScreen> {
               );
             },
           ),
+        ),
         ),
       ),
     );
@@ -768,4 +1002,13 @@ class _WatchScreenState extends State<WatchScreen> {
     }
     return 'Subtitle ${track.id}';
   }
+}
+
+/// Transient badge shown for double-tap seeks and volume drags.
+class _GestureFeedback {
+  const _GestureFeedback(this.text, this.alignment, this.icon);
+
+  final String text;
+  final Alignment alignment;
+  final IconData icon;
 }
