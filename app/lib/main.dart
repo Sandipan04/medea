@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
 
@@ -191,15 +190,6 @@ class _MedeaShellState extends State<MedeaShell> {
     super.dispose();
   }
 
-  bool get _showUpload {
-    return switch (defaultTargetPlatform) {
-      TargetPlatform.linux ||
-      TargetPlatform.macOS ||
-      TargetPlatform.windows => true,
-      _ => false,
-    };
-  }
-
   Future<void> _loadInitial() async {
     await _progressController.load();
     await _loadCatalog(forceRefresh: false);
@@ -318,17 +308,16 @@ class _MedeaShellState extends State<MedeaShell> {
           onOpenItem: _openItem,
         ),
       ),
-      if (_showUpload)
-        _ShellPage(
-          label: 'Upload',
-          icon: Icons.cloud_upload_outlined,
-          selectedIcon: Icons.cloud_upload_rounded,
-          body: UploaderScreen(
-            s3: widget.s3,
-            repository: widget.repository,
-            tmdbReadToken: widget.config.tmdbReadToken,
-          ),
+      _ShellPage(
+        label: 'Upload',
+        icon: Icons.cloud_upload_outlined,
+        selectedIcon: Icons.cloud_upload_rounded,
+        body: UploaderScreen(
+          s3: widget.s3,
+          repository: widget.repository,
+          tmdbReadToken: widget.config.tmdbReadToken,
         ),
+      ),
       _ShellPage(
         label: 'Settings',
         icon: Icons.settings_outlined,

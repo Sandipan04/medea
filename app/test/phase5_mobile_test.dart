@@ -9,6 +9,7 @@ import 'package:medea/core/theme/medea_theme.dart';
 import 'package:medea/features/browse/browse_screen.dart';
 import 'package:medea/features/details/details_screen.dart';
 import 'package:medea/features/home/home_screen.dart';
+import 'package:medea/features/uploader/uploader_screen.dart';
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -30,6 +31,18 @@ class _FakeCatalogRepository extends CatalogRepository {
 
   @override
   Future<void> saveProgress(ProgressStore store) async {}
+}
+
+/// [CatalogRepository] test double for the uploader that returns a fixture.
+class _FakeUploadRepository extends CatalogRepository {
+  _FakeUploadRepository() : super(s3: S3Client(config: _testConfig()));
+
+  @override
+  Future<MediaCatalog> loadCatalog({bool forceRefresh = false}) async =>
+      _sampleCatalog();
+
+  @override
+  Future<void> saveCatalog(MediaCatalog catalog) async {}
 }
 
 const MediaItem _movie = MediaItem(
@@ -233,6 +246,20 @@ void main() {
             onPlayTarget: (_) {},
           ),
         );
+      });
+
+      testWidgets('UploaderScreen @ $label', (tester) async {
+        final repository = _FakeUploadRepository();
+
+        await _expectNoOverflow(
+          tester,
+          size,
+          (s3) => UploaderScreen(s3: s3, repository: repository),
+        );
+
+        // Let the async catalog load settle, then re-check for late errors.
+        await tester.pump();
+        expect(tester.takeException(), isNull);
       });
     }
   });

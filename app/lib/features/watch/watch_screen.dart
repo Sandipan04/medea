@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
+import 'package:screen_brightness/screen_brightness.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../../core/catalog/catalog_models.dart' as catalog;
@@ -57,11 +58,20 @@ class _WatchScreenState extends State<WatchScreen> {
   final ValueNotifier<bool> _controlsVisible = ValueNotifier<bool>(true);
   final ValueNotifier<_GestureFeedback?> _feedback =
       ValueNotifier<_GestureFeedback?>(null);
+  final ValueNotifier<Duration?> _seekDragPreview = ValueNotifier<Duration?>(
+    null,
+  );
 
   Timer? _controlsTimer;
   Timer? _feedbackTimer;
   Offset _lastDoubleTapLocal = Offset.zero;
   bool _volumeDragging = false;
+  bool _brightnessDragging = false;
+  double _brightness = 0.5;
+
+  bool _seekDragging = false;
+  Duration _dragStartPosition = Duration.zero;
+  double _dragPixels = 0;
 
   Duration _lastProgressPosition = Duration.zero;
   bool _wasPlaying = false;
@@ -79,6 +89,9 @@ class _WatchScreenState extends State<WatchScreen> {
     _bindStreams();
     unawaited(_enableWakelock());
     _applyMobileChrome();
+    if (_isMobile) {
+      unawaited(_primeBrightness());
+    }
     unawaited(_startPlayback());
   }
 
@@ -89,6 +102,28 @@ class _WatchScreenState extends State<WatchScreen> {
       await WakelockPlus.enable();
     } catch (_) {
       // No platform channel (desktop / widget tests): ignore.
+    }
+  }
+
+  /// Reads the current application brightness so the left-half gesture starts
+  /// from the live value. Falls back to 50% when the channel is unavailable.
+  Future<void> _primeBrightness() async {
+    try {
+      final value = await ScreenBrightness.instance.application;
+      if (!_disposed) {
+        // Some platforms report -1 when no application override is set yet.
+        _brightness = value > 0 ? value.clamp(0.05, 1.0).toDouble() : 0.5;
+      }
+    } catch (_) {
+      _brightness = 0.5;
+    }
+  }
+
+  Future<void> _setBrightness(double value) async {
+    try {
+      await ScreenBrightness.instance.setApplicationScreenBrightness(value);
+    } catch (_) {
+      // Never break playback if the brightness channel fails.
     }
   }
 
@@ -277,16 +312,44 @@ class _WatchScreenState extends State<WatchScreen> {
     }
   }
 
-  void _onVolumeDragStart(DragStartDetails details, double width) {
-    _volumeDragging = details.localPosition.dx >= width / 2;
+  /// Right half adjusts volume; on mobile the left half adjusts application
+  /// brightness instead.
+  void _onVerticalDragStart(DragStartDetails details, double width) {
+    final onLeftHalf = details.localPosition.dx < width / 2;
+    if (_isMobile && onLeftHalf) {
+      _brightnessDragging = true;
+      _volumeDragging = false;
+      return;
+    }
+    _brightnessDragging = false;
+    _volumeDragging = !onLeftHalf;
   }
 
-  void _onVolumeDragUpdate(DragUpdateDetails details, double height) {
-    if (!_volumeDragging || height <= 0) {
+  void _onVerticalDragUpdate(DragUpdateDetails details, double height) {
+    if (height <= 0) {
+      return;
+    }
+    if (_brightnessDragging) {
+      final next = (_brightness - details.delta.dy / height)
+          .clamp(0.05, 1.0)
+          .toDouble();
+      _brightness = next;
+      unawaited(_setBrightness(next));
+      _flashFeedback(
+        _GestureFeedback(
+          'Brightness ${(next * 100).round()}%',
+          Alignment.center,
+          Icons.brightness_6,
+        ),
+      );
+      return;
+    }
+    if (!_volumeDragging) {
       return;
     }
     final next = (_player.state.volume - details.delta.dy / height * 100)
-        .clamp(0.0, 100.0);
+        .clamp(0.0, 100.0)
+        .toDouble();
     _muted = next <= 0;
     _volume.value = next;
     unawaited(_player.setVolume(next));
@@ -299,8 +362,63 @@ class _WatchScreenState extends State<WatchScreen> {
     );
   }
 
-  void _onVolumeDragEnd() {
+  void _onVerticalDragEnd() {
     _volumeDragging = false;
+    _brightnessDragging = false;
+  }
+
+  /// Starts a horizontal scrub preview. Seeking is deferred until drag end to
+  /// avoid stalling the HTTP stream.
+  void _onSeekDragStart(DragStartDetails details) {
+    if (_duration.value.inMilliseconds <= 0) {
+      return;
+    }
+    _seekDragging = true;
+    _dragStartPosition = _position.value;
+    _dragPixels = 0;
+    _seekDragPreview.value = _dragStartPosition;
+  }
+
+  void _onSeekDragUpdate(DragUpdateDetails details) {
+    if (!_seekDragging) {
+      return;
+    }
+    final duration = _duration.value;
+    if (duration.inMilliseconds <= 0) {
+      return;
+    }
+    _dragPixels += details.delta.dx;
+    final offsetMs = (_dragPixels / 5 * 1000).round();
+    var target = _dragStartPosition + Duration(milliseconds: offsetMs);
+    if (target < Duration.zero) {
+      target = Duration.zero;
+    }
+    if (target > duration) {
+      target = duration;
+    }
+    _seekDragPreview.value = target;
+  }
+
+  void _onSeekDragEnd() {
+    final target = _seekDragPreview.value;
+    final start = _dragStartPosition;
+    _seekDragging = false;
+    _seekDragPreview.value = null;
+    if (target == null) {
+      return;
+    }
+    final delta = target - start;
+    if (delta.inMilliseconds.abs() < 500) {
+      return;
+    }
+    unawaited(_player.seek(target));
+    _flashFeedback(
+      _GestureFeedback(
+        _formatOffset(delta),
+        delta.isNegative ? Alignment.centerLeft : Alignment.centerRight,
+        delta.isNegative ? Icons.fast_rewind : Icons.fast_forward,
+      ),
+    );
   }
 
   Widget _controlsVisibility(Widget child) {
@@ -333,10 +451,13 @@ class _WatchScreenState extends State<WatchScreen> {
             },
             onDoubleTap: () => _handleDoubleTap(width),
             onVerticalDragStart: (details) =>
-                _onVolumeDragStart(details, width),
+                _onVerticalDragStart(details, width),
             onVerticalDragUpdate: (details) =>
-                _onVolumeDragUpdate(details, height),
-            onVerticalDragEnd: (_) => _onVolumeDragEnd(),
+                _onVerticalDragUpdate(details, height),
+            onVerticalDragEnd: (_) => _onVerticalDragEnd(),
+            onHorizontalDragStart: _onSeekDragStart,
+            onHorizontalDragUpdate: _onSeekDragUpdate,
+            onHorizontalDragEnd: (_) => _onSeekDragEnd(),
             child: const SizedBox.expand(),
           );
         },
@@ -380,6 +501,55 @@ class _WatchScreenState extends State<WatchScreen> {
                     ),
                   ],
                 ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  /// Centered scrub badge shown while dragging horizontally.
+  Widget _seekPreviewHud() {
+    return ValueListenableBuilder<Duration?>(
+      valueListenable: _seekDragPreview,
+      builder: (context, target, _) {
+        if (target == null) {
+          return const SizedBox.shrink();
+        }
+        final deltaSeconds =
+            (target.inMilliseconds - _dragStartPosition.inMilliseconds) ~/
+            1000;
+        final offset = deltaSeconds == 0
+            ? ''
+            : ' (${deltaSeconds > 0 ? '+' : '-'}${deltaSeconds.abs()}s)';
+        return IgnorePointer(
+          child: Align(
+            alignment: Alignment.center,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+              decoration: BoxDecoration(
+                color: Colors.black.withValues(alpha: 0.6),
+                borderRadius: BorderRadius.circular(999),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  const Icon(
+                    Icons.fast_forward,
+                    size: 20,
+                    color: Colors.white,
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    '${_formatDuration(target)}$offset',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
               ),
             ),
           ),
@@ -597,6 +767,17 @@ class _WatchScreenState extends State<WatchScreen> {
     _controlsTimer?.cancel();
     _feedbackTimer?.cancel();
     _restoreMobileChrome();
+    if (_isMobile) {
+      try {
+        unawaited(
+          ScreenBrightness.instance
+              .resetApplicationScreenBrightness()
+              .catchError((Object _) {}),
+        );
+      } catch (_) {
+        // Never touch screen_brightness on desktop.
+      }
+    }
     try {
       unawaited(WakelockPlus.disable().catchError((Object _) {}));
     } catch (_) {
@@ -626,6 +807,7 @@ class _WatchScreenState extends State<WatchScreen> {
     _scrubMillis.dispose();
     _controlsVisible.dispose();
     _feedback.dispose();
+    _seekDragPreview.dispose();
     super.dispose();
   }
 
@@ -652,6 +834,7 @@ class _WatchScreenState extends State<WatchScreen> {
               ),
               _gestureLayer(),
               _feedbackHud(),
+              _seekPreviewHud(),
               if (_errorMessage != null) _errorOverlay(),
               _topBar(context),
               _bottomBar(),
@@ -964,6 +1147,11 @@ class _WatchScreenState extends State<WatchScreen> {
         ? rate.toStringAsFixed(1)
         : rate.toString();
     return '${text}x';
+  }
+
+  static String _formatOffset(Duration delta) {
+    final seconds = (delta.inMilliseconds / 1000).round();
+    return '${seconds > 0 ? '+' : '-'}${seconds.abs()}s';
   }
 
   static String _formatDuration(Duration duration) {

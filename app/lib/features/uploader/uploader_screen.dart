@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:http/http.dart' as http;
 import 'package:material_ui/material_ui.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../../core/catalog/catalog_models.dart';
 import '../../core/catalog/catalog_repository.dart';
@@ -150,6 +151,16 @@ class _UploaderScreenState extends State<UploaderScreen> {
   bool get _isMovie => _library == LibraryType.movie;
 
   bool get _isAddEpisode => !_isMovie && _mode == _UploadMode.addEpisode;
+
+  void _selectMode(_UploadMode mode) {
+    setState(() {
+      _mode = mode;
+      if (_isAddEpisode && _existingSeries.isNotEmpty) {
+        _selectedSeriesId ??= _existingSeries.first.id;
+      }
+      _syncSelectedSeries();
+    });
+  }
 
   List<MediaItem> get _existingSeries {
     final catalog = _catalog;
@@ -466,6 +477,13 @@ class _UploaderScreenState extends State<UploaderScreen> {
     });
 
     try {
+      // Keep the device awake so Android does not suspend mid-upload.
+      await WakelockPlus.enable();
+    } catch (_) {
+      // No platform channel (desktop / widget tests): uploads still work.
+    }
+
+    try {
       var catalog = _catalog ?? await widget.repository.loadCatalog();
       catalog = _ensureLibrary(catalog);
 
@@ -660,6 +678,12 @@ class _UploaderScreenState extends State<UploaderScreen> {
         _stage = 'Failed';
         _error = 'Upload failed.\n${_describe(error)}';
       });
+    } finally {
+      try {
+        await WakelockPlus.disable();
+      } catch (_) {
+        // Platform channel unavailable; ignore.
+      }
     }
   }
 
@@ -897,31 +921,60 @@ class _UploaderScreenState extends State<UploaderScreen> {
         ),
         if (!_isMovie) ...<Widget>[
           const SizedBox(height: 16),
-          SegmentedButton<_UploadMode>(
-            segments: const <ButtonSegment<_UploadMode>>[
-              ButtonSegment<_UploadMode>(
-                value: _UploadMode.newItem,
-                label: Text('New series'),
-                icon: Icon(Icons.add),
-              ),
-              ButtonSegment<_UploadMode>(
-                value: _UploadMode.addEpisode,
-                label: Text('Add episode'),
-                icon: Icon(Icons.playlist_add),
-              ),
-            ],
-            selected: <_UploadMode>{_mode},
-            onSelectionChanged: busy
-                ? null
-                : (selection) {
-                    setState(() {
-                      _mode = selection.first;
-                      if (_isAddEpisode && _existingSeries.isNotEmpty) {
-                        _selectedSeriesId ??= _existingSeries.first.id;
-                      }
-                      _syncSelectedSeries();
-                    });
-                  },
+          LayoutBuilder(
+            builder: (context, constraints) {
+              // Segmented labels are wide; stack them on narrow phones.
+              if (constraints.maxWidth < 420) {
+                return Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: <Widget>[
+                    ChoiceChip(
+                      avatar: const Icon(Icons.add, size: 18),
+                      label: const Text('New series'),
+                      selected: _mode == _UploadMode.newItem,
+                      onSelected: busy
+                          ? null
+                          : (selected) {
+                              if (selected) {
+                                _selectMode(_UploadMode.newItem);
+                              }
+                            },
+                    ),
+                    ChoiceChip(
+                      avatar: const Icon(Icons.playlist_add, size: 18),
+                      label: const Text('Add episode'),
+                      selected: _mode == _UploadMode.addEpisode,
+                      onSelected: busy
+                          ? null
+                          : (selected) {
+                              if (selected) {
+                                _selectMode(_UploadMode.addEpisode);
+                              }
+                            },
+                    ),
+                  ],
+                );
+              }
+              return SegmentedButton<_UploadMode>(
+                segments: const <ButtonSegment<_UploadMode>>[
+                  ButtonSegment<_UploadMode>(
+                    value: _UploadMode.newItem,
+                    label: Text('New series'),
+                    icon: Icon(Icons.add),
+                  ),
+                  ButtonSegment<_UploadMode>(
+                    value: _UploadMode.addEpisode,
+                    label: Text('Add episode'),
+                    icon: Icon(Icons.playlist_add),
+                  ),
+                ],
+                selected: <_UploadMode>{_mode},
+                onSelectionChanged: busy
+                    ? null
+                    : (selection) => _selectMode(selection.first),
+              );
+            },
           ),
           if (_isAddEpisode) ...<Widget>[
             const SizedBox(height: 16),
@@ -1163,13 +1216,15 @@ class _UploaderScreenState extends State<UploaderScreen> {
           ],
         ),
         const SizedBox(height: 16),
-        Row(
+        Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 12,
+          runSpacing: 8,
           children: <Widget>[
-            Expanded(
-              child: Text(
-                'Subtitles (${_subtitles.length})',
-                style: const TextStyle(fontWeight: FontWeight.w600),
-              ),
+            Text(
+              'Subtitles (${_subtitles.length})',
+              style: const TextStyle(fontWeight: FontWeight.w600),
             ),
             OutlinedButton.icon(
               onPressed: busy ? null : _pickSubtitle,
@@ -1215,6 +1270,11 @@ class _UploaderScreenState extends State<UploaderScreen> {
     final fraction = _totalBytes > 0
         ? (_sentBytes / _totalBytes).clamp(0.0, 1.0)
         : null;
+    // Long labels overflow narrow phones in the button's intrinsic row.
+    final narrow = MediaQuery.sizeOf(context).width < 430;
+    final label = narrow
+        ? 'Upload'
+        : (_isAddEpisode ? 'Upload episode' : 'Upload to library');
     return _card(
       title: '5. Upload',
       children: <Widget>[
@@ -1239,7 +1299,7 @@ class _UploaderScreenState extends State<UploaderScreen> {
                   child: CircularProgressIndicator(strokeWidth: 2),
                 )
               : const Icon(Icons.cloud_upload),
-          label: Text(_isAddEpisode ? 'Upload episode' : 'Upload to library'),
+          label: Text(label),
         ),
       ],
     );
