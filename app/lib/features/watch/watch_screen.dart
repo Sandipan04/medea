@@ -9,8 +9,8 @@ import 'package:media_kit_video/media_kit_video.dart';
 import '../../core/catalog/catalog_models.dart' as catalog;
 import '../../core/catalog/progress_controller.dart';
 import '../../core/player/medea_player.dart';
+import '../../core/player/playback_target.dart';
 import '../../core/s3/s3_client.dart';
-import 'playback_target.dart';
 
 /// Distraction-free theatre player for a single [PlaybackTarget].
 ///

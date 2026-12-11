@@ -1,12 +1,13 @@
 import 'package:flutter/foundation.dart';
 
-import '../../core/catalog/catalog_models.dart' as catalog;
+import '../catalog/catalog_models.dart' as catalog;
 
 /// Immutable description of a playable title passed into `WatchScreen`.
 ///
-/// Kept deliberately small so `features/watch` does not depend on the full
-/// catalog model, and so a movie or a single episode can be described the same
-/// way.
+/// Kept deliberately small so screens do not need the full catalog model, and so
+/// a movie or a single episode can be described the same way. It lives in
+/// `core/` so that every feature can construct one without importing another
+/// feature's internals.
 @immutable
 class PlaybackTarget {
   const PlaybackTarget({

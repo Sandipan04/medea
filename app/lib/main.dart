@@ -9,10 +9,14 @@ import 'core/catalog/catalog_repository.dart';
 import 'core/catalog/progress_controller.dart';
 import 'core/config/config_repository.dart';
 import 'core/config/s3_config.dart';
+import 'core/player/playback_target.dart';
 import 'core/s3/s3_client.dart';
+import 'core/theme/medea_theme.dart';
+import 'features/browse/browse_screen.dart';
+import 'features/details/details_screen.dart';
+import 'features/home/home_screen.dart';
 import 'features/setup/setup_screen.dart';
 import 'features/uploader/uploader_screen.dart';
-import 'features/watch/playback_target.dart';
 import 'features/watch/watch_screen.dart';
 
 void main() {
@@ -30,24 +34,10 @@ class MedeaApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final colorScheme = ColorScheme.fromSeed(
-      seedColor: const Color(0xFFE50914),
-      brightness: Brightness.dark,
-    );
-
     return MaterialApp(
       title: 'Medea',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        brightness: Brightness.dark,
-        colorScheme: colorScheme,
-        scaffoldBackgroundColor: const Color(0xFF0B0B0F),
-        inputDecorationTheme: const InputDecorationTheme(
-          filled: true,
-          fillColor: Color(0xFF15151C),
-          border: OutlineInputBorder(),
-        ),
-      ),
+      theme: MedeaTheme.dark(),
       home: const AppRoot(),
     );
   }
@@ -142,7 +132,24 @@ class _AppRootState extends State<AppRoot> {
   }
 }
 
-/// Minimal dark navigation shell with Library, Upload and Settings.
+/// A single destination in the app shell.
+class _ShellPage {
+  const _ShellPage({
+    required this.label,
+    required this.icon,
+    required this.selectedIcon,
+    required this.body,
+  });
+
+  final String label;
+  final IconData icon;
+  final IconData selectedIcon;
+  final Widget body;
+}
+
+/// Dark navigation shell: compact left rail on wide screens, bottom bar on
+/// narrow screens. Details and Watch screens are pushed here so that no feature
+/// imports another feature's internals.
 class MedeaShell extends StatefulWidget {
   const MedeaShell({
     super.key,
@@ -167,11 +174,15 @@ class _MedeaShellState extends State<MedeaShell> {
   int _index = 0;
   late final ProgressController _progressController;
 
+  MediaCatalog? _catalog;
+  bool _loadingCatalog = true;
+  bool _refreshing = false;
+
   @override
   void initState() {
     super.initState();
     _progressController = ProgressController(repository: widget.repository);
-    unawaited(_progressController.load());
+    unawaited(_loadInitial());
   }
 
   @override
@@ -189,90 +200,12 @@ class _MedeaShellState extends State<MedeaShell> {
     };
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final pages = <Widget>[
-      _LibraryPreview(
-        repository: widget.repository,
-        s3: widget.s3,
-        progressController: _progressController,
-      ),
-      if (_showUpload)
-        UploaderScreen(
-          s3: widget.s3,
-          repository: widget.repository,
-          tmdbReadToken: widget.config.tmdbReadToken,
-        ),
-      SetupScreen(
-        repository: widget.configRepository,
-        onSaved: widget.onSettingsSaved,
-      ),
-    ];
-
-    final destinations = <NavigationDestination>[
-      const NavigationDestination(
-        icon: Icon(Icons.video_library_outlined),
-        selectedIcon: Icon(Icons.video_library),
-        label: 'Library',
-      ),
-      if (_showUpload)
-        const NavigationDestination(
-          icon: Icon(Icons.cloud_upload_outlined),
-          selectedIcon: Icon(Icons.cloud_upload),
-          label: 'Upload',
-        ),
-      const NavigationDestination(
-        icon: Icon(Icons.settings_outlined),
-        selectedIcon: Icon(Icons.settings),
-        label: 'Settings',
-      ),
-    ];
-
-    final safeIndex = _index.clamp(0, pages.length - 1);
-
-    return Scaffold(
-      body: IndexedStack(index: safeIndex, children: pages),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: safeIndex,
-        onDestinationSelected: (value) => setState(() => _index = value),
-        destinations: destinations,
-      ),
-    );
-  }
-}
-
-/// Minimal catalog preview. The full browsing UI arrives in Phase 4.
-class _LibraryPreview extends StatefulWidget {
-  const _LibraryPreview({
-    required this.repository,
-    required this.s3,
-    required this.progressController,
-  });
-
-  final CatalogRepository repository;
-  final S3Client s3;
-  final ProgressController progressController;
-
-  @override
-  State<_LibraryPreview> createState() => _LibraryPreviewState();
-}
-
-class _LibraryPreviewState extends State<_LibraryPreview> {
-  MediaCatalog? _catalog;
-  bool _loading = true;
-  String? _error;
-
-  @override
-  void initState() {
-    super.initState();
-    unawaited(_load(forceRefresh: false));
+  Future<void> _loadInitial() async {
+    await _progressController.load();
+    await _loadCatalog(forceRefresh: false);
   }
 
-  Future<void> _load({required bool forceRefresh}) async {
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
+  Future<void> _loadCatalog({required bool forceRefresh}) async {
     try {
       final catalog = await widget.repository.loadCatalog(
         forceRefresh: forceRefresh,
@@ -282,411 +215,272 @@ class _LibraryPreviewState extends State<_LibraryPreview> {
       }
       setState(() {
         _catalog = catalog;
-        _loading = false;
+        _loadingCatalog = false;
       });
     } catch (error) {
       if (!mounted) {
         return;
       }
       setState(() {
-        _loading = false;
-        _error = 'Could not load the catalog: $error';
+        _catalog ??= MediaCatalog.initial();
+        _loadingCatalog = false;
       });
+      _showError('Failed to load catalog: $error');
     }
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final colors = Theme.of(context).colorScheme;
-    final catalog = _catalog;
-    final items = catalog?.items ?? const <MediaItem>[];
-
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('Library'),
-        actions: <Widget>[
-          IconButton(
-            tooltip: 'Refresh',
-            onPressed: _loading ? null : () => _load(forceRefresh: true),
-            icon: _loading
-                ? const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : const Icon(Icons.refresh),
-          ),
-        ],
-      ),
-      body: Builder(
-        builder: (context) {
-          if (_loading && catalog == null) {
-            return const Center(child: CircularProgressIndicator());
-          }
-          if (_error != null && items.isEmpty) {
-            return Center(
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: SelectableText(
-                  _error!,
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: colors.error),
-                ),
-              ),
-            );
-          }
-          if (items.isEmpty) {
-            return Center(
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: Text(
-                  'Your library is empty.\n'
-                  'Use the Upload tab to add your first title.',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: colors.onSurfaceVariant),
-                ),
-              ),
-            );
-          }
-          return ListView.builder(
-            padding: const EdgeInsets.symmetric(vertical: 8),
-            itemCount: items.length,
-            itemBuilder: (context, index) {
-              final item = items[index];
-              return _LibraryItemTile(
-                item: item,
-                s3: widget.s3,
-                libraryName: _libraryName(catalog, item.libraryId),
-                progressController: widget.progressController,
-                onTap: () => _openItem(item),
-              );
-            },
-          );
-        },
-      ),
-    );
-  }
-
-  static String _libraryName(MediaCatalog? catalog, String libraryId) {
-    if (catalog != null) {
-      for (final library in catalog.libraries) {
-        if (library.id == libraryId) {
-          return library.name;
-        }
+  /// Reloads `catalog.json` and `progress.json` from Garage.
+  Future<void> _refresh() async {
+    if (_refreshing) {
+      return;
+    }
+    setState(() => _refreshing = true);
+    try {
+      await _progressController.load();
+      final catalog = await widget.repository.loadCatalog(forceRefresh: true);
+      if (!mounted) {
+        return;
+      }
+      setState(() => _catalog = catalog);
+    } catch (error) {
+      _showError('Refresh failed: $error');
+    } finally {
+      if (mounted) {
+        setState(() => _refreshing = false);
       }
     }
-    return libraryId;
   }
 
   void _openItem(MediaItem item) {
-    if (item.isMovie) {
-      _openMovie(item);
-    } else {
-      unawaited(_showEpisodes(item));
-    }
-  }
-
-  void _openMovie(MediaItem item) {
-    final storageKey = item.storageKey;
-    if (storageKey == null || storageKey.isEmpty) {
-      _showMessage('This title has no video file yet.');
-      return;
-    }
-    _pushPlayback(
-      PlaybackTarget(
-        itemId: item.id,
-        title: item.title,
-        storageKey: storageKey,
-        externalSubtitles: item.subtitles,
-      ),
-    );
-  }
-
-  Future<void> _showEpisodes(MediaItem item) async {
-    final episodes = <EpisodeItem>[...item.episodes]
-      ..sort((a, b) {
-        final season = a.seasonNumber.compareTo(b.seasonNumber);
-        return season != 0
-            ? season
-            : a.episodeNumber.compareTo(b.episodeNumber);
-      });
-    if (episodes.isEmpty) {
-      _showMessage('This title has no episodes yet.');
-      return;
-    }
-
-    await showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: const Color(0xFF15151C),
-      isScrollControlled: true,
-      builder: (sheetContext) {
-        return SafeArea(
-          child: ConstrainedBox(
-            constraints: BoxConstraints(
-              maxHeight: MediaQuery.of(sheetContext).size.height * 0.7,
-            ),
-            child: AnimatedBuilder(
-              animation: widget.progressController,
-              builder: (context, _) {
-                return ListView.builder(
-                  shrinkWrap: true,
-                  itemCount: episodes.length + 1,
-                  itemBuilder: (context, index) {
-                    if (index == 0) {
-                      return ListTile(
-                        dense: true,
-                        title: Text(
-                          item.title,
-                          style: const TextStyle(fontWeight: FontWeight.w600),
-                        ),
-                        subtitle: Text('${episodes.length} episodes'),
-                      );
-                    }
-                    final episode = episodes[index - 1];
-                    return _EpisodeTile(
-                      episode: episode,
-                      progress: widget.progressController.progressFor(
-                        episode.id,
-                      ),
-                      onTap: () {
-                        Navigator.of(sheetContext).pop();
-                        _openEpisode(item, episode);
-                      },
-                    );
-                  },
-                );
-              },
-            ),
-          ),
-        );
-      },
-    );
-  }
-
-  void _openEpisode(MediaItem item, EpisodeItem episode) {
-    if (episode.storageKey.isEmpty) {
-      _showMessage('This episode has no video file yet.');
-      return;
-    }
-    final subtitleLabel =
-        'S${episode.seasonNumber.toString().padLeft(2, '0')} '
-        'E${episode.episodeNumber.toString().padLeft(2, '0')} — '
-        '${episode.title}';
-    _pushPlayback(
-      PlaybackTarget(
-        itemId: episode.id,
-        title: item.title,
-        subtitle: subtitleLabel,
-        storageKey: episode.storageKey,
-        externalSubtitles: episode.subtitles,
-      ),
-    );
-  }
-
-  void _pushPlayback(PlaybackTarget target) {
-    unawaited(
-      Navigator.of(context).push(
-        MaterialPageRoute<void>(
-          builder: (_) => WatchScreen(
-            target: target,
-            s3: widget.s3,
-            progressController: widget.progressController,
-          ),
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => DetailsScreen(
+          item: item,
+          s3: widget.s3,
+          progressController: _progressController,
+          onPlayTarget: _openPlayTarget,
         ),
       ),
     );
   }
 
-  void _showMessage(String message) {
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(message)));
+  void _openPlayTarget(PlaybackTarget target) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => WatchScreen(
+          target: target,
+          s3: widget.s3,
+          progressController: _progressController,
+        ),
+      ),
+    );
   }
-}
 
-class _LibraryItemTile extends StatelessWidget {
-  const _LibraryItemTile({
-    required this.item,
-    required this.s3,
-    required this.libraryName,
-    required this.progressController,
-    required this.onTap,
-  });
-
-  final MediaItem item;
-  final S3Client s3;
-  final String libraryName;
-  final ProgressController progressController;
-  final VoidCallback onTap;
+  void _showError(String message) {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    messenger?.showSnackBar(
+      SnackBar(
+        behavior: SnackBarBehavior.floating,
+        backgroundColor: MedeaColors.surfaceHigh,
+        content: Text(message),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
-    final colors = Theme.of(context).colorScheme;
-    final posterKey = item.posterKey;
-    final subtitleParts = <String>[
-      libraryName,
-      if (item.year != null) '${item.year}',
-      if (!item.isMovie) '${item.episodes.length} episodes',
+    final catalog = _catalog;
+    if (_loadingCatalog || catalog == null) {
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
+
+    final pages = <_ShellPage>[
+      _ShellPage(
+        label: 'Home',
+        icon: Icons.home_outlined,
+        selectedIcon: Icons.home_rounded,
+        body: HomeScreen(
+          catalog: catalog,
+          s3: widget.s3,
+          progressController: _progressController,
+          onOpenItem: _openItem,
+          onPlayTarget: _openPlayTarget,
+          onRefresh: _refresh,
+        ),
+      ),
+      _ShellPage(
+        label: 'Browse',
+        icon: Icons.search_outlined,
+        selectedIcon: Icons.search_rounded,
+        body: BrowseScreen(
+          catalog: catalog,
+          s3: widget.s3,
+          onOpenItem: _openItem,
+        ),
+      ),
+      if (_showUpload)
+        _ShellPage(
+          label: 'Upload',
+          icon: Icons.cloud_upload_outlined,
+          selectedIcon: Icons.cloud_upload_rounded,
+          body: UploaderScreen(
+            s3: widget.s3,
+            repository: widget.repository,
+            tmdbReadToken: widget.config.tmdbReadToken,
+          ),
+        ),
+      _ShellPage(
+        label: 'Settings',
+        icon: Icons.settings_outlined,
+        selectedIcon: Icons.settings_rounded,
+        body: SetupScreen(
+          repository: widget.configRepository,
+          onSaved: widget.onSettingsSaved,
+        ),
+      ),
     ];
 
-    return AnimatedBuilder(
-      animation: progressController,
-      builder: (context, _) {
-        final movieProgress = item.isMovie
-            ? progressController.progressFor(item.id)
-            : null;
-        final watchedEpisodes = item.isMovie
-            ? 0
-            : item.episodes
-                  .where(
-                    (episode) =>
-                        progressController.progressFor(episode.id)?.completed ??
-                        false,
-                  )
-                  .length;
+    final safeIndex = _index.clamp(0, pages.length - 1);
 
-        return ListTile(
-          onTap: onTap,
-          leading: SizedBox(
-            width: 44,
-            height: 64,
-            child: posterKey == null
-                ? _placeholder(colors)
-                : ClipRRect(
-                    borderRadius: BorderRadius.circular(6),
-                    child: Image.network(
-                      s3.presignGetUrl(posterKey).toString(),
-                      fit: BoxFit.cover,
-                      cacheWidth: 88,
-                      errorBuilder: (_, _, _) => _placeholder(colors),
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final wide = constraints.maxWidth >= 800;
+        if (wide) {
+          return Scaffold(
+            body: Row(
+              children: <Widget>[
+                NavigationRail(
+                  selectedIndex: safeIndex,
+                  onDestinationSelected: (value) =>
+                      setState(() => _index = value),
+                  labelType: NavigationRailLabelType.all,
+                  leading: Padding(
+                    padding: const EdgeInsets.only(top: 12, bottom: 8),
+                    child: _RailRefreshButton(
+                      spinning: _refreshing,
+                      onPressed: _refresh,
                     ),
                   ),
+                  trailing: const Padding(
+                    padding: EdgeInsets.only(top: 12),
+                    child: _RailBrand(),
+                  ),
+                  destinations: <NavigationRailDestination>[
+                    for (final page in pages)
+                      NavigationRailDestination(
+                        icon: Icon(page.icon),
+                        selectedIcon: Icon(page.selectedIcon),
+                        label: Text(page.label),
+                      ),
+                  ],
+                ),
+                const VerticalDivider(width: 1),
+                Expanded(
+                  child: IndexedStack(
+                    index: safeIndex,
+                    children: <Widget>[for (final page in pages) page.body],
+                  ),
+                ),
+              ],
+            ),
+          );
+        }
+
+        return Scaffold(
+          appBar: AppBar(
+            title: Text(pages[safeIndex].label),
+            actions: <Widget>[
+              _AppBarRefreshButton(spinning: _refreshing, onPressed: _refresh),
+              const SizedBox(width: 4),
+            ],
           ),
-          title: Text(item.title),
-          subtitle: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              Text(subtitleParts.join(' · ')),
-              if (movieProgress != null &&
-                  !movieProgress.completed &&
-                  movieProgress.fraction > 0)
-                Padding(
-                  padding: const EdgeInsets.only(top: 4),
-                  child: LinearProgressIndicator(value: movieProgress.fraction),
+          body: IndexedStack(
+            index: safeIndex,
+            children: <Widget>[for (final page in pages) page.body],
+          ),
+          bottomNavigationBar: NavigationBar(
+            selectedIndex: safeIndex,
+            onDestinationSelected: (value) => setState(() => _index = value),
+            destinations: <NavigationDestination>[
+              for (final page in pages)
+                NavigationDestination(
+                  icon: Icon(page.icon),
+                  selectedIcon: Icon(page.selectedIcon),
+                  label: page.label,
                 ),
             ],
           ),
-          trailing: _trailing(colors, movieProgress, watchedEpisodes),
         );
       },
     );
   }
-
-  Widget? _trailing(
-    ColorScheme colors,
-    WatchProgress? movieProgress,
-    int watchedEpisodes,
-  ) {
-    if (!item.isMovie) {
-      if (item.episodes.isNotEmpty && watchedEpisodes == item.episodes.length) {
-        return const _Badge(label: 'Watched');
-      }
-      if (watchedEpisodes > 0) {
-        return Text(
-          '$watchedEpisodes/${item.episodes.length}',
-          style: TextStyle(color: colors.onSurfaceVariant),
-        );
-      }
-      return null;
-    }
-
-    if (movieProgress?.completed ?? false) {
-      return const _Badge(label: 'Watched');
-    }
-    if (item.rating != null) {
-      return Row(
-        mainAxisSize: MainAxisSize.min,
-        children: <Widget>[
-          const Icon(Icons.star, size: 16, color: Colors.amber),
-          const SizedBox(width: 4),
-          Text(item.rating!.toStringAsFixed(1)),
-        ],
-      );
-    }
-    return null;
-  }
-
-  Widget _placeholder(ColorScheme colors) {
-    return Container(
-      decoration: BoxDecoration(
-        color: colors.surfaceContainerHighest,
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Icon(
-        item.isMovie ? Icons.movie : Icons.tv,
-        size: 22,
-        color: colors.onSurfaceVariant,
-      ),
-    );
-  }
 }
 
-/// A single episode row inside the temporary episode-list sheet.
-class _EpisodeTile extends StatelessWidget {
-  const _EpisodeTile({
-    required this.episode,
-    required this.progress,
-    required this.onTap,
-  });
+/// Refresh control shown at the top of the desktop [NavigationRail].
+class _RailRefreshButton extends StatelessWidget {
+  const _RailRefreshButton({required this.spinning, required this.onPressed});
 
-  final EpisodeItem episode;
-  final WatchProgress? progress;
-  final VoidCallback onTap;
+  final bool spinning;
+  final Future<void> Function() onPressed;
 
   @override
   Widget build(BuildContext context) {
-    final watched = progress?.completed ?? false;
-    final fraction = progress?.fraction ?? 0;
-    final label =
-        'S${episode.seasonNumber.toString().padLeft(2, '0')} '
-        'E${episode.episodeNumber.toString().padLeft(2, '0')} — '
-        '${episode.title}';
-
-    return ListTile(
-      onTap: onTap,
-      leading: Icon(
-        watched ? Icons.check_circle : Icons.play_circle_outline,
-        color: watched ? Colors.green : null,
-      ),
-      title: Text(label),
-      subtitle: !watched && progress != null && fraction > 0
-          ? Padding(
-              padding: const EdgeInsets.only(top: 4),
-              child: LinearProgressIndicator(value: fraction),
+    return IconButton(
+      tooltip: 'Refresh library',
+      onPressed: spinning ? null : () => onPressed(),
+      icon: spinning
+          ? const SizedBox(
+              width: 18,
+              height: 18,
+              child: CircularProgressIndicator(strokeWidth: 2),
             )
-          : null,
+          : const Icon(Icons.refresh_rounded),
     );
   }
 }
 
-/// Small rounded status chip (e.g. `Watched`).
-class _Badge extends StatelessWidget {
-  const _Badge({required this.label});
+/// Refresh control used in the narrow-layout [AppBar].
+class _AppBarRefreshButton extends StatelessWidget {
+  const _AppBarRefreshButton({required this.spinning, required this.onPressed});
 
-  final String label;
+  final bool spinning;
+  final Future<void> Function() onPressed;
 
   @override
   Widget build(BuildContext context) {
-    final colors = Theme.of(context).colorScheme;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-      decoration: BoxDecoration(
-        color: colors.primaryContainer,
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Text(
-        label,
-        style: TextStyle(fontSize: 11, color: colors.onPrimaryContainer),
+    return IconButton(
+      tooltip: 'Refresh library',
+      onPressed: spinning ? null : () => onPressed(),
+      icon: spinning
+          ? const SizedBox(
+              width: 18,
+              height: 18,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            )
+          : const Icon(Icons.refresh_rounded),
+    );
+  }
+}
+
+/// Wordmark shown at the bottom of the desktop rail.
+class _RailBrand extends StatelessWidget {
+  const _RailBrand();
+
+  @override
+  Widget build(BuildContext context) {
+    return RotatedBox(
+      quarterTurns: 3,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        child: Text(
+          'MEDEA',
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 4,
+            color: MedeaColors.textSecondary.withValues(alpha: 0.7),
+          ),
+        ),
       ),
     );
   }
