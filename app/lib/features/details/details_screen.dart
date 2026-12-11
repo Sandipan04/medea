@@ -20,7 +20,7 @@ class DetailsScreen extends StatefulWidget {
   });
 
   final MediaItem item;
-  final S3Client s3;
+  final S3Client? s3;
   final ProgressController progressController;
   final ValueChanged<PlaybackTarget> onPlayTarget;
 

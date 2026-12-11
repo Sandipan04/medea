@@ -1,5 +1,7 @@
 import 'package:flutter/foundation.dart';
 
+import '../sources/source_models.dart';
+
 /// The kind of content a library holds.
 enum LibraryType { movie, series, anime }
 
@@ -133,6 +135,7 @@ class SubtitleTrack {
     required this.label,
     required this.format,
     required this.storageKey,
+    this.localPath,
   });
 
   /// Stable identifier (usually the S3 key or a slug).
@@ -150,12 +153,17 @@ class SubtitleTrack {
   /// Object key in the bucket.
   final String storageKey;
 
+  /// Absolute path on disk for a local sidecar subtitle file, when this track
+  /// belongs to a [`MediaSourceType.local`] item.
+  final String? localPath;
+
   SubtitleTrack copyWith({
     String? id,
     String? lang,
     String? label,
     String? format,
     String? storageKey,
+    Object? localPath = _unset,
   }) {
     return SubtitleTrack(
       id: id ?? this.id,
@@ -163,6 +171,9 @@ class SubtitleTrack {
       label: label ?? this.label,
       format: format ?? this.format,
       storageKey: storageKey ?? this.storageKey,
+      localPath: identical(localPath, _unset)
+          ? this.localPath
+          : localPath as String?,
     );
   }
 
@@ -173,6 +184,7 @@ class SubtitleTrack {
       'label': label,
       'format': format,
       'storageKey': storageKey,
+      'localPath': localPath,
     };
   }
 
@@ -183,6 +195,7 @@ class SubtitleTrack {
       label: json['label']?.toString() ?? '',
       format: json['format']?.toString() ?? 'srt',
       storageKey: json['storageKey']?.toString() ?? '',
+      localPath: json['localPath']?.toString(),
     );
   }
 }
@@ -202,6 +215,7 @@ class EpisodeItem {
     required this.durationSec,
     required this.subtitles,
     required this.addedAt,
+    this.localFilePath,
   });
 
   final String id;
@@ -227,6 +241,9 @@ class EpisodeItem {
   /// ISO-8601 timestamp of when the episode was added.
   final String addedAt;
 
+  /// Absolute path on disk for a locally scanned episode file.
+  final String? localFilePath;
+
   EpisodeItem copyWith({
     String? id,
     int? seasonNumber,
@@ -239,6 +256,7 @@ class EpisodeItem {
     Object? durationSec = _unset,
     List<SubtitleTrack>? subtitles,
     String? addedAt,
+    Object? localFilePath = _unset,
   }) {
     return EpisodeItem(
       id: id ?? this.id,
@@ -254,6 +272,9 @@ class EpisodeItem {
           : durationSec as int?,
       subtitles: subtitles ?? this.subtitles,
       addedAt: addedAt ?? this.addedAt,
+      localFilePath: identical(localFilePath, _unset)
+          ? this.localFilePath
+          : localFilePath as String?,
     );
   }
 
@@ -270,6 +291,7 @@ class EpisodeItem {
       'durationSec': durationSec,
       'subtitles': subtitles.map((track) => track.toJson()).toList(),
       'addedAt': addedAt,
+      'localFilePath': localFilePath,
     };
   }
 
@@ -288,6 +310,7 @@ class EpisodeItem {
           .map(SubtitleTrack.fromJson)
           .toList(growable: false),
       addedAt: json['addedAt']?.toString() ?? '',
+      localFilePath: json['localFilePath']?.toString(),
     );
   }
 }
@@ -315,6 +338,8 @@ class MediaItem {
     required this.subtitles,
     required this.episodes,
     required this.addedAt,
+    this.sourceType = MediaSourceType.rawS3,
+    this.localFilePath,
   });
 
   /// Slug or UUID identifier, unique across the catalog.
@@ -363,7 +388,16 @@ class MediaItem {
   /// ISO-8601 timestamp of when the item was added.
   final String addedAt;
 
+  /// Where this item's playable media lives.
+  final MediaSourceType sourceType;
+
+  /// Absolute path on disk for a locally scanned movie file (movies only).
+  final String? localFilePath;
+
   bool get isMovie => type == 'movie';
+
+  /// Whether this item is backed by a local folder rather than cloud storage.
+  bool get isLocal => sourceType == MediaSourceType.local;
 
   MediaItem copyWith({
     String? id,
@@ -385,6 +419,8 @@ class MediaItem {
     List<SubtitleTrack>? subtitles,
     List<EpisodeItem>? episodes,
     String? addedAt,
+    MediaSourceType? sourceType,
+    Object? localFilePath = _unset,
   }) {
     return MediaItem(
       id: id ?? this.id,
@@ -420,6 +456,10 @@ class MediaItem {
       subtitles: subtitles ?? this.subtitles,
       episodes: episodes ?? this.episodes,
       addedAt: addedAt ?? this.addedAt,
+      sourceType: sourceType ?? this.sourceType,
+      localFilePath: identical(localFilePath, _unset)
+          ? this.localFilePath
+          : localFilePath as String?,
     );
   }
 
@@ -444,6 +484,8 @@ class MediaItem {
       'subtitles': subtitles.map((track) => track.toJson()).toList(),
       'episodes': episodes.map((episode) => episode.toJson()).toList(),
       'addedAt': addedAt,
+      'sourceType': mediaSourceTypeToJson(sourceType),
+      'localFilePath': localFilePath,
     };
   }
 
@@ -472,6 +514,8 @@ class MediaItem {
           .map(EpisodeItem.fromJson)
           .toList(growable: false),
       addedAt: json['addedAt']?.toString() ?? '',
+      sourceType: mediaSourceTypeFromJson(json['sourceType']),
+      localFilePath: json['localFilePath']?.toString(),
     );
   }
 }

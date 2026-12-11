@@ -112,8 +112,9 @@ class S3Image extends StatefulWidget {
     this.semanticLabel,
   });
 
-  /// S3 client used to download missing objects.
-  final S3Client s3;
+  /// S3 client used to download missing objects. May be `null` for local-only
+  /// items with no poster source, in which case the fallback icon is shown.
+  final S3Client? s3;
 
   /// Bucket key such as `assets/posters/<id>.jpg`. `null` renders the fallback.
   final String? objectKey;
@@ -173,7 +174,17 @@ class _S3ImageState extends State<S3Image> {
     if (mounted) {
       setState(() => _loading = true);
     }
-    final file = await S3ImageCache.instance.resolve(widget.s3, key);
+    final client = widget.s3;
+    if (client == null) {
+      if (mounted) {
+        setState(() {
+          _file = null;
+          _loading = false;
+        });
+      }
+      return;
+    }
+    final file = await S3ImageCache.instance.resolve(client, key);
     if (!mounted) {
       return;
     }

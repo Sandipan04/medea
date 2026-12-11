@@ -14,7 +14,8 @@ class PlaybackTarget {
     required this.itemId,
     required this.title,
     this.subtitle,
-    required this.storageKey,
+    this.storageKey,
+    this.localFilePath,
     this.externalSubtitles = const <catalog.SubtitleTrack>[],
     this.season,
     this.episode,
@@ -29,8 +30,11 @@ class PlaybackTarget {
   /// Optional secondary line, e.g. `S01 E02 — Episode Name`.
   final String? subtitle;
 
-  /// Object key of the video file in the bucket.
-  final String storageKey;
+  /// Object key of the video file in the bucket (remote sources only).
+  final String? storageKey;
+
+  /// Absolute path on disk for a locally scanned video file.
+  final String? localFilePath;
 
   /// Sidecar subtitles that can be loaded from the bucket on demand.
   final List<catalog.SubtitleTrack> externalSubtitles;
@@ -40,4 +44,11 @@ class PlaybackTarget {
 
   /// Episode number when the target is an episode, otherwise `null`.
   final int? episode;
+
+  /// Whether this target plays a file from local disk rather than the bucket.
+  bool get isLocal => localFilePath != null && localFilePath!.isNotEmpty;
+
+  /// Whether the target has any playable location (local file or S3 key).
+  bool get hasVideo =>
+      isLocal || (storageKey != null && storageKey!.isNotEmpty);
 }

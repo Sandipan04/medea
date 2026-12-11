@@ -39,7 +39,7 @@ class WatchScreen extends StatefulWidget {
   });
 
   final PlaybackTarget target;
-  final S3Client s3;
+  final S3Client? s3;
   final ProgressController progressController;
 
   /// Optional OpenSubtitles API key enabling in-app subtitle downloads.
@@ -323,19 +323,30 @@ class _WatchScreenState extends State<WatchScreen> {
   }
 
   Future<void> _startPlayback() async {
-    if (widget.target.storageKey.isEmpty) {
+    if (!widget.target.hasVideo) {
       setState(() => _errorMessage = 'This title has no video file.');
       return;
     }
 
-    final uri = widget.s3.presignGetUrl(
-      widget.target.storageKey,
-      expires: _presignLifetime,
-    );
-    _presignedUrl = uri;
     final resume = widget.progressController.resumePositionFor(
       widget.target.itemId,
     );
+
+    final Uri uri;
+    if (widget.target.isLocal) {
+      uri = Uri.file(widget.target.localFilePath!);
+    } else {
+      final client = widget.s3;
+      if (client == null) {
+        setState(() => _errorMessage = 'Cloud storage is not connected.');
+        return;
+      }
+      uri = client.presignGetUrl(
+        widget.target.storageKey!,
+        expires: _presignLifetime,
+      );
+      _presignedUrl = uri;
+    }
 
     try {
       await _player.openStream(uri, startAt: resume);
@@ -758,7 +769,10 @@ class _WatchScreenState extends State<WatchScreen> {
   /// Hands the current stream to an external `mpv` instance for zero-copy
   /// Wayland hardware playback (Linux escape hatch).
   Future<void> _openInMpv() async {
-    final url = _presignedUrl;
+    final target = widget.target;
+    final url = target.isLocal
+        ? Uri.file(target.localFilePath!).toString()
+        : _presignedUrl?.toString();
     if (url == null) {
       return;
     }
@@ -767,7 +781,7 @@ class _WatchScreenState extends State<WatchScreen> {
       await Process.start('mpv', <String>[
         '--hwdec=vaapi',
         '--force-media-title=${widget.target.title}',
-        url.toString(),
+        url,
       ]);
     } catch (error) {
       if (!mounted) {
@@ -882,10 +896,33 @@ class _WatchScreenState extends State<WatchScreen> {
   }
 
   Future<void> _selectExternalSubtitle(catalog.SubtitleTrack track) async {
+    final localPath = track.localPath;
+    if (localPath != null && localPath.isNotEmpty) {
+      try {
+        await _player.selectLocalSubtitle(
+          path: localPath,
+          label: track.label,
+          lang: track.lang,
+        );
+      } catch (error) {
+        if (!mounted) {
+          return;
+        }
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not load subtitles: $error')),
+        );
+      }
+      return;
+    }
+
     if (track.storageKey.isEmpty) {
       return;
     }
-    final uri = widget.s3.presignGetUrl(
+    final client = widget.s3;
+    if (client == null) {
+      return;
+    }
+    final uri = client.presignGetUrl(
       track.storageKey,
       expires: _presignLifetime,
     );

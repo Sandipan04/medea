@@ -149,6 +149,84 @@ class S3Client {
     return _signer.presignGetUrl(key, expires: expires);
   }
 
+  /// Lists the object keys under [prefix] using `ListObjectsV2`.
+  ///
+  /// Follows `NextContinuationToken` pagination and returns every key. XML is
+  /// parsed with lightweight regular expressions (no XML package).
+  Future<List<String>> listObjectKeys(String prefix) async {
+    final keys = <String>[];
+    String? continuationToken;
+
+    do {
+      final query = <String, String>{
+        'list-type': '2',
+        'prefix': prefix,
+        if (continuationToken != null && continuationToken.isNotEmpty)
+          'continuation-token': continuationToken,
+      };
+      final uri = _signer.buildUri('', query: query);
+      final response = await _send(
+        'GET',
+        uri,
+        headers: _signedHeaders(method: 'GET', key: '', query: query),
+      );
+      _ensureSuccess(response, prefix);
+
+      final body = utf8.decode(response.bodyBytes);
+      keys.addAll(parseListKeys(body));
+
+      if (!parseIsTruncated(body)) {
+        break;
+      }
+      continuationToken = parseContinuationToken(body);
+    } while (continuationToken != null && continuationToken.isNotEmpty);
+
+    return keys;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Lightweight XML parsing helpers (ListObjectsV2)
+  // ---------------------------------------------------------------------------
+
+  /// Extracts every `<Key>…</Key>` value from a `ListObjectsV2` response.
+  static List<String> parseListKeys(String xml) {
+    final keys = <String>[];
+    for (final match in RegExp(r'<Key>([\s\S]*?)</Key>').allMatches(xml)) {
+      keys.add(_xmlUnescape(match.group(1) ?? ''));
+    }
+    return keys;
+  }
+
+  /// Reads `<IsTruncated>true|false</IsTruncated>`; defaults to `false`.
+  static bool parseIsTruncated(String xml) {
+    final match = RegExp(
+      r'<IsTruncated>\s*(true|false)\s*</IsTruncated>',
+      caseSensitive: false,
+    ).firstMatch(xml);
+    return match?.group(1)?.toLowerCase() == 'true';
+  }
+
+  /// Reads `<NextContinuationToken>…</NextContinuationToken>`, if present.
+  static String? parseContinuationToken(String xml) {
+    final match = RegExp(
+      r'<NextContinuationToken>([\s\S]*?)</NextContinuationToken>',
+    ).firstMatch(xml);
+    final token = match?.group(1);
+    if (token == null) {
+      return null;
+    }
+    return _xmlUnescape(token);
+  }
+
+  static String _xmlUnescape(String value) {
+    return value
+        .replaceAll('&lt;', '<')
+        .replaceAll('&gt;', '>')
+        .replaceAll('&quot;', '"')
+        .replaceAll('&apos;', "'")
+        .replaceAll('&amp;', '&');
+  }
+
   /// Uploads [file] to [key], switching to S3 multipart upload for files larger
   /// than [partSizeBytes].
   ///

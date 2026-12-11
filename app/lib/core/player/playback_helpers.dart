@@ -58,14 +58,18 @@ EpisodeItem? nextUpEpisode(MediaItem item, ProgressController progress) {
 /// Builds a [PlaybackTarget] for a single episode, or `null` when the episode
 /// has no video file.
 PlaybackTarget? playbackTargetForEpisode(MediaItem item, EpisodeItem episode) {
-  if (episode.storageKey.isEmpty) {
-    return null;
+  final localPath = episode.localFilePath;
+  if (localPath == null || localPath.isEmpty) {
+    if (episode.storageKey.isEmpty) {
+      return null;
+    }
   }
   return PlaybackTarget(
     itemId: episode.id,
     title: item.title,
     subtitle: '${episodeCode(episode)} — ${episode.title}',
-    storageKey: episode.storageKey,
+    storageKey: episode.storageKey.isEmpty ? null : episode.storageKey,
+    localFilePath: (localPath == null || localPath.isEmpty) ? null : localPath,
     externalSubtitles: episode.subtitles,
     season: episode.seasonNumber,
     episode: episode.episodeNumber,
@@ -81,6 +85,15 @@ PlaybackTarget? playbackTargetForItem(
   ProgressController progress,
 ) {
   if (item.isMovie) {
+    final localPath = item.localFilePath;
+    if (localPath != null && localPath.isNotEmpty) {
+      return PlaybackTarget(
+        itemId: item.id,
+        title: item.title,
+        localFilePath: localPath,
+        externalSubtitles: item.subtitles,
+      );
+    }
     final key = item.storageKey;
     if (key == null || key.isEmpty) {
       return null;

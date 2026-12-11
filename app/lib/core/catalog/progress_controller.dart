@@ -14,11 +14,26 @@ class ProgressController extends ChangeNotifier {
     required this.repository,
     this.syncInterval = const Duration(seconds: 15),
     DateTime Function()? clock,
-  }) : _clock = clock ?? DateTime.now;
+    String? profileId,
+    String? deviceId,
+  }) : _clock = clock ?? DateTime.now {
+    _profileId = (profileId == null || profileId.isEmpty) ? null : profileId;
+    _deviceId = deviceId ?? '';
+    _applyToRepository();
+  }
 
   final CatalogRepository repository;
   final Duration syncInterval;
   final DateTime Function() _clock;
+
+  String? _profileId;
+  String _deviceId = '';
+
+  /// The active profile, or `null` for local-only / legacy progress.
+  String? get profileId => _profileId;
+
+  /// The stable per-install device identifier used for per-device progress.
+  String get deviceId => _deviceId;
 
   ProgressStore _store = ProgressStore.empty();
   DateTime? _lastSyncAt;
@@ -53,8 +68,27 @@ class ProgressController extends ChangeNotifier {
     return Duration(seconds: progress.positionSec);
   }
 
-  /// Loads `meta/progress.json` and notifies listeners.
+  /// Switches the active profile (and optional device id) and notifies listeners
+  /// so the caller can reload progress for the new profile.
+  void switchProfile(String? profileId, {String? deviceId}) {
+    _profileId = (profileId == null || profileId.isEmpty) ? null : profileId;
+    if (deviceId != null && deviceId.isNotEmpty) {
+      _deviceId = deviceId;
+    }
+    _applyToRepository();
+    notifyListeners();
+  }
+
+  void _applyToRepository() {
+    repository.profileId = _profileId;
+    if (_deviceId.isNotEmpty) {
+      repository.deviceId = _deviceId;
+    }
+  }
+
+  /// Loads the progress store and notifies listeners.
   Future<void> load() async {
+    _applyToRepository();
     final store = await repository.loadProgress();
     if (_disposed) {
       return;
@@ -105,6 +139,7 @@ class ProgressController extends ChangeNotifier {
     _lastSyncAt = now;
     _writing = true;
     try {
+      _applyToRepository();
       await repository.saveProgress(_store);
     } catch (error) {
       // Persisting progress must never interrupt playback (e.g. when offline).

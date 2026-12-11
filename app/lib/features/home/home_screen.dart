@@ -24,7 +24,7 @@ class HomeScreen extends StatelessWidget {
   });
 
   final MediaCatalog catalog;
-  final S3Client s3;
+  final S3Client? s3;
   final ProgressController progressController;
   final ValueChanged<MediaItem> onOpenItem;
   final ValueChanged<PlaybackTarget> onPlayTarget;
@@ -198,7 +198,7 @@ class _HeroSpotlight extends StatelessWidget {
   });
 
   final MediaItem item;
-  final S3Client s3;
+  final S3Client? s3;
   final ProgressController progressController;
   final ValueChanged<MediaItem> onOpenItem;
   final ValueChanged<PlaybackTarget> onPlayTarget;
@@ -381,7 +381,7 @@ class _ContinueRail extends StatelessWidget {
   });
 
   final List<_ContinueEntry> entries;
-  final S3Client s3;
+  final S3Client? s3;
   final ValueChanged<PlaybackTarget> onPlayTarget;
 
   @override
@@ -412,11 +412,13 @@ class _ContinueRail extends StatelessWidget {
     if (episode != null) {
       return playbackTargetForEpisode(entry.item, episode)!;
     }
-    final key = entry.item.storageKey ?? '';
+    final localPath = entry.item.localFilePath;
+    final storageKey = entry.item.storageKey;
     return PlaybackTarget(
       itemId: entry.item.id,
       title: entry.item.title,
-      storageKey: key,
+      storageKey: (storageKey == null || storageKey.isEmpty) ? null : storageKey,
+      localFilePath: (localPath == null || localPath.isEmpty) ? null : localPath,
       externalSubtitles: entry.item.subtitles,
     );
   }
@@ -430,7 +432,7 @@ class _ContinueCard extends StatelessWidget {
   });
 
   final _ContinueEntry entry;
-  final S3Client s3;
+  final S3Client? s3;
   final VoidCallback onTap;
 
   @override
@@ -534,7 +536,7 @@ class _PosterRail extends StatelessWidget {
   });
 
   final List<MediaItem> items;
-  final S3Client s3;
+  final S3Client? s3;
   final ValueChanged<MediaItem> onOpenItem;
 
   @override
@@ -570,7 +572,7 @@ class _PosterCard extends StatefulWidget {
   });
 
   final MediaItem item;
-  final S3Client s3;
+  final S3Client? s3;
   final VoidCallback onTap;
 
   @override

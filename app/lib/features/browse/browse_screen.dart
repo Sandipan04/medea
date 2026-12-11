@@ -2,9 +2,21 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/catalog/catalog_models.dart';
 import '../../core/s3/s3_client.dart';
+import '../../core/sources/source_models.dart';
 import '../../core/theme/medea_theme.dart';
 import '../../core/theme/s3_image.dart';
 import 'browse_filter.dart';
+
+/// Source-scoped filter for the browse grid.
+enum _SourceFilter {
+  all('All'),
+  local('Local'),
+  cloud('Cloud');
+
+  const _SourceFilter(this.label);
+
+  final String label;
+}
 
 /// Filterable catalog with instant search, library/genre filters and sort.
 class BrowseScreen extends StatefulWidget {
@@ -16,7 +28,7 @@ class BrowseScreen extends StatefulWidget {
   });
 
   final MediaCatalog catalog;
-  final S3Client s3;
+  final S3Client? s3;
   final ValueChanged<MediaItem> onOpenItem;
 
   @override
@@ -30,6 +42,7 @@ class _BrowseScreenState extends State<BrowseScreen> {
   BrowseLibraryFilter _filter = BrowseLibraryFilter.all;
   String? _genre;
   BrowseSortOption _sort = BrowseSortOption.recentlyAdded;
+  _SourceFilter _sourceFilter = _SourceFilter.all;
 
   @override
   void dispose() {
@@ -41,8 +54,22 @@ class _BrowseScreenState extends State<BrowseScreen> {
   Widget build(BuildContext context) {
     final allItems = widget.catalog.items;
     final genres = collectGenres(allItems);
+    final hasLocal = allItems.any(
+      (item) => item.sourceType == MediaSourceType.local,
+    );
+    final hasCloud = allItems.any(
+      (item) => item.sourceType == MediaSourceType.rawS3,
+    );
+    final showSourceFilter = hasLocal && hasCloud;
+    final sourceItems = allItems.where((item) {
+      return switch (_sourceFilter) {
+        _SourceFilter.all => true,
+        _SourceFilter.local => item.sourceType == MediaSourceType.local,
+        _SourceFilter.cloud => item.sourceType == MediaSourceType.rawS3,
+      };
+    }).toList(growable: false);
     final items = filterAndSortItems(
-      items: allItems,
+      items: sourceItems,
       libraryTypes: _libraryTypes,
       query: _query,
       filter: _filter,
@@ -117,6 +144,25 @@ class _BrowseScreenState extends State<BrowseScreen> {
                   ),
                 ],
               ),
+              if (showSourceFilter) ...<Widget>[
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: <Widget>[
+                    for (final source in _SourceFilter.values)
+                      ChoiceChip(
+                        label: Text(source.label),
+                        selected: _sourceFilter == source,
+                        showCheckmark: false,
+                        visualDensity: VisualDensity.compact,
+                        onSelected: (_) =>
+                            setState(() => _sourceFilter = source),
+                      ),
+                  ],
+                ),
+              ],
             ],
           ),
         ),
@@ -143,6 +189,7 @@ class _BrowseScreenState extends State<BrowseScreen> {
                     return _BrowsePosterCard(
                       item: item,
                       s3: widget.s3,
+                      showSourceBadge: showSourceFilter,
                       onTap: () => widget.onOpenItem(item),
                     );
                   },
@@ -271,11 +318,15 @@ class _BrowsePosterCard extends StatefulWidget {
     required this.item,
     required this.s3,
     required this.onTap,
+    this.showSourceBadge = false,
   });
 
   final MediaItem item;
-  final S3Client s3;
+  final S3Client? s3;
   final VoidCallback onTap;
+
+  /// When true a small local/cloud glyph is shown next to the meta line.
+  final bool showSourceBadge;
 
   @override
   State<_BrowsePosterCard> createState() => _BrowsePosterCardState();
@@ -408,12 +459,37 @@ class _BrowsePosterCardState extends State<_BrowsePosterCard> {
                       style: textTheme.titleMedium?.copyWith(fontSize: 13),
                     ),
                     const SizedBox(height: 3),
-                    Text(
-                      _metaLine(item),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: textTheme.bodySmall?.copyWith(fontSize: 11),
-                    ),
+                    if (widget.showSourceBadge)
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Icon(
+                            item.isLocal
+                                ? Icons.folder_outlined
+                                : Icons.cloud_outlined,
+                            size: 11,
+                            color: MedeaColors.textSecondary,
+                          ),
+                          const SizedBox(width: 3),
+                          Flexible(
+                            child: Text(
+                              _metaLine(item),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: textTheme.bodySmall?.copyWith(
+                                fontSize: 11,
+                              ),
+                            ),
+                          ),
+                        ],
+                      )
+                    else
+                      Text(
+                        _metaLine(item),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: textTheme.bodySmall?.copyWith(fontSize: 11),
+                      ),
                   ],
                 ),
               ),
