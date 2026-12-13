@@ -1,7 +1,10 @@
 # Usage
 
-Medea has four destinations — **Home**, **Browse**, **Upload** and **Settings** —
-reachable from the left rail on wide screens or the bottom bar on phones.
+Medea has five destinations — **Home**, **Browse**, **Schedule**, **Upload** and
+**Settings** — reachable from the left rail on wide screens or the bottom bar on
+phones. **Storage & Transfers** lives inside Settings. With the optional hub
+server connected, **Upload** uses the server's presigned uploads; with a raw S3
+source it signs uploads on-device.
 
 ---
 
@@ -169,12 +172,101 @@ Upload behaviour:
 On Linux, file selection uses native pickers via `file_picker`; install
 `kdialog` (KDE) or `zenity` (GNOME/other) as the optdepends suggest.
 
+### Per-item folder & sidecars (v2)
+
+New uploads group everything for a title in one folder:
+
+- **Movies:** `movies/<slug>/` holds the video, `poster.*`, `backdrop.*`, a
+  `subtitles/` folder and an `audio/` folder for external tracks (`.mka`, `.mp3`,
+  `.flac`, …).
+- **Series/Anime:** `<series|anime>/<slug>/` holds `poster.*`/`backdrop.*` and a
+  `season-<NN>/` folder per season, each with episode files plus nested
+  `subtitles/` and `audio/` folders.
+
+The uploader can attach external subtitle files and external audio tracks; they
+are uploaded alongside the video and referenced from the catalog. Older flat
+`media/…` keys keep working unchanged.
+
+---
+
+## Sources & Integrations
+
+Open **Settings → Sources** to add, enable/disable or remove sources. Any mix can
+run at once, and the library aggregates items from every enabled source:
+
+| Source | What you enter |
+| --- | --- |
+| **Medea Hub Server** | Server URL + username/password (sign in). The hub mints presigned URLs; no bucket keys are stored on the device. |
+| **Raw S3** | Endpoint, bucket, region, access key id, secret. Signed on-device; supports multiple credential profiles. |
+| **Local Folders** | One or more directory paths scanned recursively. Works fully offline. |
+
+**Settings → Integrations** holds the app-wide third-party keys:
+
+- **TMDB Read Token** — metadata, artwork and the release schedule for
+  movies/series.
+- **OpenSubtitles API Key** — in-app subtitle downloads.
+
+These are shared by every source (they are no longer entered per bucket).
+
+---
+
+## Storage & Transfers
+
+Open **Settings → Storage & Transfers** (there is also a compact summary card in
+Settings). It shows one card per connected endpoint:
+
+- **Used vs limit bar.** The quota bar turns **amber above 80%** and **crimson
+  above 95%** of the configured limit.
+- **Counts.** Movies, Series, Anime and Episodes on that endpoint, plus an
+  **Online/Offline** badge.
+- **Set Limit.** Enter a limit in GB, or choose **Unlimited**. Uploads and
+  transfers that would exceed the limit are blocked with an available-vs-required
+  message before any bytes move.
+- **Transfer Media…** opens a multi-select sheet: pick a **Source**, select one
+  or more items, pick a **Destination**, choose **Copy** or **Move**, then run it
+  with a live progress bar and a **Cancel** button.
+
+Transfers move the whole item folder (video/episodes, subtitles, external audio,
+poster/backdrop), stage through disk (never buffering a full video in RAM), and —
+for **Move** — delete the source only after the destination copy is verified. On
+Android a wake-lock keeps the device awake during a transfer.
+
+For a single title, open it and use **Transfer to another storage…** on the
+details screen.
+
+---
+
+## Schedule
+
+The **Schedule** tab spans **7 days before through 7 days after today** (15 days
+total). Pick a day to see its airings:
+
+- **Anime** episodes from **AniList**.
+- **Movie/series** releases from **TMDB**.
+
+Both require the corresponding integration token. The details screen also shows a
+title's next/last episode status.
+
+---
+
+## Metadata editor
+
+Open a title and choose **Edit metadata** to open the editor sheet. Search
+**TMDB** or **AniList** to pull a match, or edit fields by hand:
+
+- Title, overview, year, rating, genres.
+- Poster and backdrop.
+
+Saving writes the corrected item back to its owning source so every device sees
+the change after a refresh.
+
 ---
 
 ## Settings
 
-The Setup/Settings screen shows the same fields as first-run setup. You can view
-and change the endpoint, bucket, region, keys, TMDB token and OpenSubtitles API
-key, run **Test Connection**, and save. Saved credentials live in the platform
-secure store (`flutter_secure_storage`); on Linux this needs `gnome-keyring` or
-KWallet via `libsecret`.
+The Setup/Settings screen is organised into sections: **Sources**,
+**Integrations**, **Appearance**, and **Storage & Transfers**. You can add or
+edit sources, run **Test Connection** on a raw S3 source, manage the app-wide
+TMDB/OpenSubtitles keys, pick an accent colour, and set storage limits. Saved
+credentials live in the platform secure store (`flutter_secure_storage`); on
+Linux this needs `gnome-keyring` or KWallet via `libsecret`.

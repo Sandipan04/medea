@@ -1,12 +1,17 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/catalog/catalog_models.dart';
 import '../../core/catalog/progress_controller.dart';
+import '../../core/metadata/metadata_models.dart';
+import '../../core/metadata/schedule_service.dart';
 import '../../core/player/playback_helpers.dart';
 import '../../core/player/playback_target.dart';
 import '../../core/s3/s3_client.dart';
 import '../../core/theme/medea_theme.dart';
 import '../../core/theme/s3_image.dart';
+import 'metadata_editor_sheet.dart';
 
 /// Title detail screen: wide backdrop header, metadata, and either a movie file
 /// panel or a season/episode browser.
@@ -17,6 +22,12 @@ class DetailsScreen extends StatefulWidget {
     required this.s3,
     required this.progressController,
     required this.onPlayTarget,
+    this.onSearchMetadata,
+    this.onSaveMetadata,
+    this.onItemUpdated,
+    this.scheduleSource,
+    this.tmdbToken,
+    this.onTransfer,
   });
 
   final MediaItem item;
@@ -24,27 +35,103 @@ class DetailsScreen extends StatefulWidget {
   final ProgressController progressController;
   final ValueChanged<PlaybackTarget> onPlayTarget;
 
+  /// Optional release-schedule source used for the next-episode banner.
+  final ScheduleDataSource? scheduleSource;
+
+  /// TMDB read token forwarded to [scheduleSource].
+  final String? tmdbToken;
+
+  /// Resolves external metadata matches for the in-editor re-fetch bar.
+  final Future<List<MetadataSearchResult>> Function(
+    MetadataProvider provider,
+    String query,
+    bool isTv,
+  )?
+  onSearchMetadata;
+
+  /// Persists an edited item to its owning source.
+  final Future<MediaItem> Function(MediaItem edited)? onSaveMetadata;
+
+  /// Notifies the shell that an item was edited so it can patch its in-memory
+  /// catalog immediately (Home/Browse reflect the new poster without a wait).
+  final ValueChanged<MediaItem>? onItemUpdated;
+
+  /// Opens the cross-storage transfer flow for this item. When `null` the
+  /// action is hidden.
+  final Future<void> Function(MediaItem item)? onTransfer;
+
   @override
   State<DetailsScreen> createState() => _DetailsScreenState();
 }
 
 class _DetailsScreenState extends State<DetailsScreen> {
+  late MediaItem _item;
   int? _season;
+  ShowAiringStatus? _airingStatus;
+  Timer? _countdownTimer;
 
   @override
   void initState() {
     super.initState();
-    if (!widget.item.isMovie) {
-      final next = nextUpEpisode(widget.item, widget.progressController);
-      final grouped = groupBySeason(widget.item);
+    _item = widget.item;
+    if (!_item.isMovie) {
+      final next = nextUpEpisode(_item, widget.progressController);
+      final grouped = groupBySeason(_item);
       final seasons = grouped.keys.toList()..sort();
       _season = next?.seasonNumber ?? (seasons.isEmpty ? null : seasons.first);
+      _loadAiringStatus();
     }
   }
 
   @override
+  void dispose() {
+    _countdownTimer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _loadAiringStatus() async {
+    final source = widget.scheduleSource;
+    if (source == null || _item.isMovie) {
+      return;
+    }
+    try {
+      final status = await source.fetchShowAiringStatus(
+        _item,
+        tmdbToken: widget.tmdbToken,
+      );
+      if (!mounted) {
+        return;
+      }
+      setState(() => _airingStatus = status);
+      _startCountdownTimer();
+    } catch (_) {
+      // Offline or provider error: fail silently, no banner is shown.
+    }
+  }
+
+  /// Repaints the countdown banner every 30s while a future airing exists.
+  void _startCountdownTimer() {
+    _countdownTimer?.cancel();
+    final status = _airingStatus;
+    if (status == null || !status.hasUpcoming) {
+      return;
+    }
+    _countdownTimer = Timer.periodic(const Duration(seconds: 30), (timer) {
+      if (!mounted) {
+        timer.cancel();
+        return;
+      }
+      final next = status.nextAiringAt;
+      if (next == null || !next.isAfter(DateTime.now().toUtc())) {
+        timer.cancel();
+      }
+      setState(() {});
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final item = widget.item;
+    final item = _item;
 
     return Scaffold(
       extendBodyBehindAppBar: true,
@@ -78,9 +165,10 @@ class _DetailsScreenState extends State<DetailsScreen> {
 
   Widget _buildHeader(BuildContext context, MediaItem item) {
     final textTheme = Theme.of(context).textTheme;
-    final imageKey = (item.backdropKey ?? '').isNotEmpty
-        ? item.backdropKey
-        : item.posterKey;
+    final hasBackdrop = (item.backdropKey ?? '').isNotEmpty ||
+        (item.backdropUrl ?? '').isNotEmpty;
+    final imageKey = hasBackdrop ? item.backdropKey : item.posterKey;
+    final imageUrl = hasBackdrop ? item.backdropUrl : item.posterUrl;
     final topInset = MediaQuery.paddingOf(context).top + kToolbarHeight + 8;
 
     return Stack(
@@ -89,6 +177,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
           child: S3Image(
             s3: widget.s3,
             objectKey: imageKey,
+            imageUrl: imageUrl,
             cacheWidth: 1280,
             fallbackIcon: Icons.movie_outlined,
           ),
@@ -210,6 +299,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
       child: S3Image(
         s3: widget.s3,
         objectKey: item.posterKey,
+        imageUrl: item.posterUrl,
         cacheWidth: 320,
         borderRadius: BorderRadius.circular(MedeaTheme.radius),
         fallbackIcon: item.isMovie ? Icons.movie_outlined : Icons.tv_outlined,
@@ -257,8 +347,48 @@ class _DetailsScreenState extends State<DetailsScreen> {
               padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
             ),
           ),
+        if (widget.onSearchMetadata != null && widget.onSaveMetadata != null)
+          OutlinedButton.icon(
+            onPressed: _editMetadata,
+            icon: const Icon(Icons.edit_rounded),
+            label: const Text('Edit Metadata'),
+            style: OutlinedButton.styleFrom(
+              foregroundColor: MedeaColors.textPrimary,
+              side: const BorderSide(color: MedeaColors.border),
+              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+            ),
+          ),
+        if (widget.onTransfer != null)
+          OutlinedButton.icon(
+            onPressed: () => widget.onTransfer!(item),
+            icon: const Icon(Icons.swap_horiz_rounded),
+            label: const Text('Transfer to another storage…'),
+            style: OutlinedButton.styleFrom(
+              foregroundColor: MedeaColors.textPrimary,
+              side: const BorderSide(color: MedeaColors.border),
+              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+            ),
+          ),
       ],
     );
+  }
+
+  Future<void> _editMetadata() async {
+    final onSearch = widget.onSearchMetadata;
+    final onSave = widget.onSaveMetadata;
+    if (onSearch == null || onSave == null) {
+      return;
+    }
+    final saved = await showMetadataEditorSheet(
+      context: context,
+      item: _item,
+      onSearch: onSearch,
+      onSave: onSave,
+    );
+    if (saved != null && mounted) {
+      setState(() => _item = saved);
+      widget.onItemUpdated?.call(saved);
+    }
   }
 
   Future<void> _startOverMovie(MediaItem item, PlaybackTarget target) async {
@@ -306,10 +436,18 @@ class _DetailsScreenState extends State<DetailsScreen> {
   }
 
   List<Widget> _buildSeriesSlivers(MediaItem item) {
+    final banner = _buildAiringBanner(item);
     final grouped = groupBySeason(item);
     final seasons = grouped.keys.toList()..sort();
     if (seasons.isEmpty) {
       return <Widget>[
+        if (banner != null)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(28, 4, 28, 12),
+              child: banner,
+            ),
+          ),
         const SliverToBoxAdapter(
           child: Padding(
             padding: EdgeInsets.all(28),
@@ -326,6 +464,13 @@ class _DetailsScreenState extends State<DetailsScreen> {
     final episodes = grouped[season] ?? const <EpisodeItem>[];
 
     return <Widget>[
+      if (banner != null)
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(28, 4, 28, 12),
+            child: banner,
+          ),
+        ),
       SliverToBoxAdapter(
         child: Padding(
           padding: const EdgeInsets.fromLTRB(28, 4, 28, 12),
@@ -385,11 +530,96 @@ class _DetailsScreenState extends State<DetailsScreen> {
     ];
   }
 
+  /// Builds the airing status banner (countdown or missing-episode) for the
+  /// title, or `null` when there is nothing to show.
+  Widget? _buildAiringBanner(MediaItem item) {
+    final status = _airingStatus;
+    if (status == null) {
+      return null;
+    }
+    final now = DateTime.now().toUtc();
+    final nextAt = status.nextAiringAt;
+    final nextEpisode = status.nextEpisodeNumber;
+
+    if (nextAt != null && nextEpisode != null && nextAt.isAfter(now)) {
+      return _AiringBanner(
+        icon: Icons.schedule_rounded,
+        accent: true,
+        message:
+            'Episode $nextEpisode airs in '
+            '${formatAiringCountdown(nextAt.difference(now))}',
+      );
+    }
+
+    if (isAiredEpisodeMissing(status, item.episodes)) {
+      final lastAt = status.lastAiredAt;
+      final when = lastAt == null
+          ? ''
+          : ' ${formatAiredAgo(now.difference(lastAt))}';
+      return _AiringBanner(
+        icon: Icons.info_outline_rounded,
+        accent: false,
+        message:
+            'Episode ${status.lastAiredEpisodeNumber} aired$when '
+            '— not yet in your storage',
+      );
+    }
+
+    return null;
+  }
+
   static String _typeLabel(MediaItem item) {
     if (item.isMovie) {
       return 'Movie';
     }
     return item.libraryId == 'anime' ? 'Anime' : 'Series';
+  }
+}
+
+/// A slim banner above the episode list for next-episode countdowns and
+/// missing-aired-episode notices.
+class _AiringBanner extends StatelessWidget {
+  const _AiringBanner({
+    required this.icon,
+    required this.accent,
+    required this.message,
+  });
+
+  final IconData icon;
+
+  /// Accent-tinted (upcoming) when `true`, muted amber (missing) otherwise.
+  final bool accent;
+  final String message;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = accent
+        ? MedeaTheme.accentOf(context)
+        : const Color(0xFFFFB74D);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(MedeaTheme.radius),
+        border: Border.all(color: color.withValues(alpha: 0.4)),
+      ),
+      child: Row(
+        children: <Widget>[
+          Icon(icon, size: 18, color: color),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              message,
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+                color: color,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 }
 

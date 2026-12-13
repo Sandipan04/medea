@@ -71,8 +71,12 @@ PlaybackTarget? playbackTargetForEpisode(MediaItem item, EpisodeItem episode) {
     storageKey: episode.storageKey.isEmpty ? null : episode.storageKey,
     localFilePath: (localPath == null || localPath.isEmpty) ? null : localPath,
     externalSubtitles: episode.subtitles,
+    externalAudio: episode.audioTracks,
     season: episode.seasonNumber,
     episode: episode.episodeNumber,
+    storageId: item.storageId,
+    sourceType: item.sourceType,
+    sourceId: item.sourceId,
   );
 }
 
@@ -92,6 +96,10 @@ PlaybackTarget? playbackTargetForItem(
         title: item.title,
         localFilePath: localPath,
         externalSubtitles: item.subtitles,
+        externalAudio: item.audioTracks,
+        storageId: item.storageId,
+        sourceType: item.sourceType,
+        sourceId: item.sourceId,
       );
     }
     final key = item.storageKey;
@@ -103,6 +111,10 @@ PlaybackTarget? playbackTargetForItem(
       title: item.title,
       storageKey: key,
       externalSubtitles: item.subtitles,
+      externalAudio: item.audioTracks,
+      storageId: item.storageId,
+      sourceType: item.sourceType,
+      sourceId: item.sourceId,
     );
   }
 

@@ -200,6 +200,80 @@ class SubtitleTrack {
   }
 }
 
+/// A single sidecar external audio track.
+@immutable
+class AudioTrack {
+  const AudioTrack({
+    required this.id,
+    required this.lang,
+    required this.label,
+    required this.format,
+    required this.storageKey,
+    this.localPath,
+  });
+
+  /// Stable identifier (usually the S3 key or a slug).
+  final String id;
+
+  /// ISO-ish language code, e.g. `en`, `ja`.
+  final String lang;
+
+  /// Display label, e.g. `Japanese (5.1)`.
+  final String label;
+
+  /// Audio format: `'mka'`, `'m4a'`, `'aac'`, …
+  final String format;
+
+  /// Object key in the bucket.
+  final String storageKey;
+
+  /// Absolute path on disk for a local external audio file, when this track
+  /// belongs to a [`MediaSourceType.local`] item.
+  final String? localPath;
+
+  AudioTrack copyWith({
+    String? id,
+    String? lang,
+    String? label,
+    String? format,
+    String? storageKey,
+    Object? localPath = _unset,
+  }) {
+    return AudioTrack(
+      id: id ?? this.id,
+      lang: lang ?? this.lang,
+      label: label ?? this.label,
+      format: format ?? this.format,
+      storageKey: storageKey ?? this.storageKey,
+      localPath: identical(localPath, _unset)
+          ? this.localPath
+          : localPath as String?,
+    );
+  }
+
+  Map<String, dynamic> toJson() {
+    return <String, dynamic>{
+      'id': id,
+      'lang': lang,
+      'label': label,
+      'format': format,
+      'storageKey': storageKey,
+      'localPath': localPath,
+    };
+  }
+
+  factory AudioTrack.fromJson(Map<String, dynamic> json) {
+    return AudioTrack(
+      id: json['id']?.toString() ?? '',
+      lang: json['lang']?.toString() ?? '',
+      label: json['label']?.toString() ?? '',
+      format: json['format']?.toString() ?? 'mka',
+      storageKey: json['storageKey']?.toString() ?? '',
+      localPath: json['localPath']?.toString(),
+    );
+  }
+}
+
 /// One episode of a series/anime.
 @immutable
 class EpisodeItem {
@@ -215,6 +289,7 @@ class EpisodeItem {
     required this.durationSec,
     required this.subtitles,
     required this.addedAt,
+    this.audioTracks = const <AudioTrack>[],
     this.localFilePath,
   });
 
@@ -238,6 +313,9 @@ class EpisodeItem {
 
   final List<SubtitleTrack> subtitles;
 
+  /// External audio tracks shipped alongside the episode file.
+  final List<AudioTrack> audioTracks;
+
   /// ISO-8601 timestamp of when the episode was added.
   final String addedAt;
 
@@ -255,6 +333,7 @@ class EpisodeItem {
     int? sizeBytes,
     Object? durationSec = _unset,
     List<SubtitleTrack>? subtitles,
+    List<AudioTrack>? audioTracks,
     String? addedAt,
     Object? localFilePath = _unset,
   }) {
@@ -271,6 +350,7 @@ class EpisodeItem {
           ? this.durationSec
           : durationSec as int?,
       subtitles: subtitles ?? this.subtitles,
+      audioTracks: audioTracks ?? this.audioTracks,
       addedAt: addedAt ?? this.addedAt,
       localFilePath: identical(localFilePath, _unset)
           ? this.localFilePath
@@ -290,6 +370,7 @@ class EpisodeItem {
       'sizeBytes': sizeBytes,
       'durationSec': durationSec,
       'subtitles': subtitles.map((track) => track.toJson()).toList(),
+      'audioTracks': audioTracks.map((track) => track.toJson()).toList(),
       'addedAt': addedAt,
       'localFilePath': localFilePath,
     };
@@ -308,6 +389,9 @@ class EpisodeItem {
       durationSec: _asInt(json['durationSec']),
       subtitles: _asObjectList(json['subtitles'])
           .map(SubtitleTrack.fromJson)
+          .toList(growable: false),
+      audioTracks: _asObjectList(json['audioTracks'])
+          .map(AudioTrack.fromJson)
           .toList(growable: false),
       addedAt: json['addedAt']?.toString() ?? '',
       localFilePath: json['localFilePath']?.toString(),
@@ -338,8 +422,13 @@ class MediaItem {
     required this.subtitles,
     required this.episodes,
     required this.addedAt,
+    this.audioTracks = const <AudioTrack>[],
     this.sourceType = MediaSourceType.rawS3,
     this.localFilePath,
+    this.storageId,
+    this.posterUrl,
+    this.backdropUrl,
+    this.sourceId,
   });
 
   /// Slug or UUID identifier, unique across the catalog.
@@ -382,6 +471,9 @@ class MediaItem {
   /// Movie-level subtitle tracks.
   final List<SubtitleTrack> subtitles;
 
+  /// Movie-level external audio tracks.
+  final List<AudioTrack> audioTracks;
+
   /// Episodes for series/anime.
   final List<EpisodeItem> episodes;
 
@@ -393,6 +485,19 @@ class MediaItem {
 
   /// Absolute path on disk for a locally scanned movie file (movies only).
   final String? localFilePath;
+
+  /// Identifier of the storage node this item lives on (server mode).
+  final String? storageId;
+
+  /// Presigned poster URL minted by the Medea server (server mode).
+  final String? posterUrl;
+
+  /// Presigned backdrop URL minted by the Medea server (server mode).
+  final String? backdropUrl;
+
+  /// Id of the registry source that owns this item, so playback, subtitles,
+  /// progress and uploads route to the exact source it came from.
+  final String? sourceId;
 
   bool get isMovie => type == 'movie';
 
@@ -417,10 +522,15 @@ class MediaItem {
     Object? fileName = _unset,
     Object? sizeBytes = _unset,
     List<SubtitleTrack>? subtitles,
+    List<AudioTrack>? audioTracks,
     List<EpisodeItem>? episodes,
     String? addedAt,
     MediaSourceType? sourceType,
     Object? localFilePath = _unset,
+    Object? storageId = _unset,
+    Object? posterUrl = _unset,
+    Object? backdropUrl = _unset,
+    Object? sourceId = _unset,
   }) {
     return MediaItem(
       id: id ?? this.id,
@@ -454,12 +564,25 @@ class MediaItem {
           ? this.sizeBytes
           : sizeBytes as int?,
       subtitles: subtitles ?? this.subtitles,
+      audioTracks: audioTracks ?? this.audioTracks,
       episodes: episodes ?? this.episodes,
       addedAt: addedAt ?? this.addedAt,
       sourceType: sourceType ?? this.sourceType,
       localFilePath: identical(localFilePath, _unset)
           ? this.localFilePath
           : localFilePath as String?,
+      storageId: identical(storageId, _unset)
+          ? this.storageId
+          : storageId as String?,
+      posterUrl: identical(posterUrl, _unset)
+          ? this.posterUrl
+          : posterUrl as String?,
+      backdropUrl: identical(backdropUrl, _unset)
+          ? this.backdropUrl
+          : backdropUrl as String?,
+      sourceId: identical(sourceId, _unset)
+          ? this.sourceId
+          : sourceId as String?,
     );
   }
 
@@ -482,10 +605,15 @@ class MediaItem {
       'fileName': fileName,
       'sizeBytes': sizeBytes,
       'subtitles': subtitles.map((track) => track.toJson()).toList(),
+      'audioTracks': audioTracks.map((track) => track.toJson()).toList(),
       'episodes': episodes.map((episode) => episode.toJson()).toList(),
       'addedAt': addedAt,
       'sourceType': mediaSourceTypeToJson(sourceType),
       'localFilePath': localFilePath,
+      'storageId': storageId,
+      'posterUrl': posterUrl,
+      'backdropUrl': backdropUrl,
+      'sourceId': sourceId,
     };
   }
 
@@ -510,12 +638,19 @@ class MediaItem {
       subtitles: _asObjectList(json['subtitles'])
           .map(SubtitleTrack.fromJson)
           .toList(growable: false),
+      audioTracks: _asObjectList(json['audioTracks'])
+          .map(AudioTrack.fromJson)
+          .toList(growable: false),
       episodes: _asObjectList(json['episodes'])
           .map(EpisodeItem.fromJson)
           .toList(growable: false),
       addedAt: json['addedAt']?.toString() ?? '',
       sourceType: mediaSourceTypeFromJson(json['sourceType']),
       localFilePath: json['localFilePath']?.toString(),
+      storageId: json['storageId']?.toString(),
+      posterUrl: json['posterUrl']?.toString(),
+      backdropUrl: json['backdropUrl']?.toString(),
+      sourceId: json['sourceId']?.toString(),
     );
   }
 }

@@ -125,6 +125,32 @@ class MedeaPlayer {
     );
   }
 
+  /// Attaches an external audio track from a presigned URL.
+  Future<void> selectExternalAudio({
+    required Uri presignedAudioUrl,
+    required String label,
+    required String lang,
+  }) {
+    return _player.setAudioTrack(
+      AudioTrack.uri(
+        presignedAudioUrl.toString(),
+        title: label,
+        language: lang,
+      ),
+    );
+  }
+
+  /// Attaches an external audio track already present on the local filesystem.
+  Future<void> selectLocalAudio({
+    required String path,
+    required String label,
+    required String lang,
+  }) {
+    return _player.setAudioTrack(
+      AudioTrack.uri(path, title: label, language: lang),
+    );
+  }
+
   /// Releases the underlying player and its resources.
   Future<void> dispose() => _player.dispose();
 

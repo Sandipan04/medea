@@ -16,6 +16,8 @@ class ProgressController extends ChangeNotifier {
     DateTime Function()? clock,
     String? profileId,
     String? deviceId,
+    this.fetchRemote,
+    this.pushRemote,
   }) : _clock = clock ?? DateTime.now {
     _profileId = (profileId == null || profileId.isEmpty) ? null : profileId;
     _deviceId = deviceId ?? '';
@@ -25,6 +27,12 @@ class ProgressController extends ChangeNotifier {
   final CatalogRepository repository;
   final Duration syncInterval;
   final DateTime Function() _clock;
+
+  /// Optional pull from a Medea Hub Server (`GET /api/progress`).
+  final Future<ProgressStore> Function()? fetchRemote;
+
+  /// Optional push to a Medea Hub Server (`POST /api/progress`).
+  final Future<void> Function(WatchProgress progress)? pushRemote;
 
   String? _profileId;
   String _deviceId = '';
@@ -87,9 +95,26 @@ class ProgressController extends ChangeNotifier {
   }
 
   /// Loads the progress store and notifies listeners.
+  ///
+  /// When a server connection is configured, remote progress is merged with the
+  /// local cache using Last-Write-Wins so a reconnect never discards newer local
+  /// or remote positions. If the server is unreachable, the local cache is used.
   Future<void> load() async {
     _applyToRepository();
-    final store = await repository.loadProgress();
+    final local = await repository.loadProgress();
+    var store = local;
+
+    final fetch = fetchRemote;
+    if (fetch != null) {
+      try {
+        final remote = await fetch();
+        store = mergeProgressStores(<ProgressStore>[remote, local]);
+      } catch (error) {
+        // Offline: fall back to the local cache already loaded above.
+        debugPrint('ProgressController: failed to fetch server progress: $error');
+      }
+    }
+
     if (_disposed) {
       return;
     }
@@ -141,6 +166,19 @@ class ProgressController extends ChangeNotifier {
     try {
       _applyToRepository();
       await repository.saveProgress(_store);
+
+      // Mirror the update to the Medea Hub Server when connected. Failures are
+      // swallowed so playback and local persistence are never interrupted.
+      final push = pushRemote;
+      if (push != null) {
+        try {
+          await push(progress);
+        } catch (error) {
+          debugPrint(
+            'ProgressController: failed to push progress to server: $error',
+          );
+        }
+      }
     } catch (error) {
       // Persisting progress must never interrupt playback (e.g. when offline).
       debugPrint('ProgressController: failed to sync progress: $error');

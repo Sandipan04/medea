@@ -5,6 +5,8 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../theme/medea_theme.dart';
+
 /// Sentinel used by [AppPreferences.copyWith] to clear a nullable field.
 const Object _unset = Object();
 
@@ -24,6 +26,7 @@ class AppPreferences {
     required this.deviceId,
     this.localDirectories = const <String>[],
     this.activeProfileId,
+    this.accent = MedeaAccent.crimson,
   });
 
   /// Stable per-install identifier (UUID v4).
@@ -35,6 +38,9 @@ class AppPreferences {
   /// Currently active user profile id, or `null` when running local-only.
   final String? activeProfileId;
 
+  /// Selected accent preset for the dark UI.
+  final MedeaAccent accent;
+
   /// Whether any local folder has been configured.
   bool get hasLocalDirectories => localDirectories.isNotEmpty;
 
@@ -42,6 +48,7 @@ class AppPreferences {
     String? deviceId,
     List<String>? localDirectories,
     Object? activeProfileId = _unset,
+    MedeaAccent? accent,
   }) {
     return AppPreferences(
       deviceId: deviceId ?? this.deviceId,
@@ -49,6 +56,7 @@ class AppPreferences {
       activeProfileId: identical(activeProfileId, _unset)
           ? this.activeProfileId
           : activeProfileId as String?,
+      accent: accent ?? this.accent,
     );
   }
 
@@ -57,6 +65,7 @@ class AppPreferences {
       'deviceId': deviceId,
       'localDirectories': localDirectories,
       'activeProfileId': activeProfileId,
+      'accent': accent.name,
     };
   }
 
@@ -69,12 +78,18 @@ class AppPreferences {
             .toList(growable: false)
         : const <String>[];
     final rawProfile = json['activeProfileId']?.toString();
+    final rawAccent = json['accent']?.toString();
+    final accent = MedeaAccent.values.firstWhere(
+      (value) => value.name == rawAccent,
+      orElse: () => MedeaAccent.crimson,
+    );
     return AppPreferences(
       deviceId: json['deviceId']?.toString() ?? '',
       localDirectories: directories,
       activeProfileId: (rawProfile == null || rawProfile.isEmpty)
           ? null
           : rawProfile,
+      accent: accent,
     );
   }
 }

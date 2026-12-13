@@ -17,6 +17,8 @@ import '../../core/metadata/opensubtitles_client.dart';
 import '../../core/player/medea_player.dart';
 import '../../core/player/playback_target.dart';
 import '../../core/s3/s3_client.dart';
+import '../../core/server/medea_server_client.dart';
+import '../../core/sources/source_models.dart';
 
 /// Orientation behaviour chosen from the player overlay.
 ///
@@ -35,12 +37,17 @@ class WatchScreen extends StatefulWidget {
     required this.target,
     required this.s3,
     required this.progressController,
+    this.serverClient,
     this.openSubtitlesApiKey,
   });
 
   final PlaybackTarget target;
   final S3Client? s3;
   final ProgressController progressController;
+
+  /// Optional Medea Hub Server client used to mint presigned URLs for
+  /// [MediaSourceType.medeaServer] targets.
+  final MedeaServerClient? serverClient;
 
   /// Optional OpenSubtitles API key enabling in-app subtitle downloads.
   final String? openSubtitlesApiKey;
@@ -333,8 +340,36 @@ class _WatchScreenState extends State<WatchScreen> {
     );
 
     final Uri uri;
-    if (widget.target.isLocal) {
+    if (widget.target.sourceType == MediaSourceType.local) {
       uri = Uri.file(widget.target.localFilePath!);
+    } else if (widget.target.sourceType == MediaSourceType.medeaServer) {
+      final client = widget.serverClient;
+      if (client == null) {
+        setState(() => _errorMessage = 'Medea server is not connected.');
+        return;
+      }
+      final storageId = widget.target.storageId;
+      if (storageId == null || storageId.isEmpty) {
+        setState(() => _errorMessage = 'This title has no storage node.');
+        return;
+      }
+      final key = widget.target.storageKey;
+      if (key == null || key.isEmpty) {
+        setState(() => _errorMessage = 'This title has no video file.');
+        return;
+      }
+      try {
+        uri = await client.getStreamUrl(storageId, key);
+      } on MedeaServerException catch (error) {
+        if (!mounted) {
+          return;
+        }
+        setState(
+          () => _errorMessage = 'Could not fetch stream URL: ${error.message}',
+        );
+        return;
+      }
+      _presignedUrl = uri;
     } else {
       final client = widget.s3;
       if (client == null) {
@@ -350,6 +385,9 @@ class _WatchScreenState extends State<WatchScreen> {
 
     try {
       await _player.openStream(uri, startAt: resume);
+      if (widget.target.externalAudio.isNotEmpty) {
+        unawaited(_selectExternalAudio(widget.target.externalAudio.first));
+      }
     } catch (error) {
       if (!mounted) {
         return;
@@ -799,6 +837,7 @@ class _WatchScreenState extends State<WatchScreen> {
 
   Future<void> _showAudioPicker() async {
     final audioTracks = _player.state.tracks.audio;
+    final externals = widget.target.externalAudio;
     await showModalBottomSheet<void>(
       context: context,
       backgroundColor: const Color(0xFF15151C),
@@ -808,7 +847,7 @@ class _WatchScreenState extends State<WatchScreen> {
             shrinkWrap: true,
             children: <Widget>[
               const ListTile(dense: true, title: Text('Audio track')),
-              if (audioTracks.isEmpty)
+              if (audioTracks.isEmpty && externals.isEmpty)
                 const ListTile(title: Text('No audio tracks detected')),
               for (final track in audioTracks)
                 ListTile(
@@ -818,6 +857,16 @@ class _WatchScreenState extends State<WatchScreen> {
                   onTap: () {
                     Navigator.of(sheetContext).pop();
                     unawaited(_player.selectAudioTrack(track));
+                  },
+                ),
+              for (final track in externals)
+                ListTile(
+                  leading: const Icon(Icons.file_download_outlined),
+                  title: Text(track.label),
+                  subtitle: Text('${track.lang} · ${track.format}'),
+                  onTap: () {
+                    Navigator.of(sheetContext).pop();
+                    unawaited(_selectExternalAudio(track));
                   },
                 ),
             ],
@@ -918,14 +967,38 @@ class _WatchScreenState extends State<WatchScreen> {
     if (track.storageKey.isEmpty) {
       return;
     }
-    final client = widget.s3;
-    if (client == null) {
-      return;
+
+    final Uri uri;
+    if (widget.target.sourceType == MediaSourceType.medeaServer) {
+      final client = widget.serverClient;
+      final storageId = widget.target.storageId;
+      if (client == null || storageId == null || storageId.isEmpty) {
+        return;
+      }
+      try {
+        uri = await client.getStreamUrl(storageId, track.storageKey);
+      } on MedeaServerException catch (error) {
+        if (!mounted) {
+          return;
+        }
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Could not load subtitles: ${error.message}'),
+          ),
+        );
+        return;
+      }
+    } else {
+      final client = widget.s3;
+      if (client == null) {
+        return;
+      }
+      uri = client.presignGetUrl(
+        track.storageKey,
+        expires: _presignLifetime,
+      );
     }
-    final uri = client.presignGetUrl(
-      track.storageKey,
-      expires: _presignLifetime,
-    );
+
     try {
       await _player.selectExternalSubtitle(
         presignedSubUrl: uri,
@@ -938,6 +1011,77 @@ class _WatchScreenState extends State<WatchScreen> {
       }
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Could not load subtitles: $error')),
+      );
+    }
+  }
+
+  Future<void> _selectExternalAudio(catalog.AudioTrack track) async {
+    final localPath = track.localPath;
+    if (localPath != null && localPath.isNotEmpty) {
+      try {
+        await _player.selectLocalAudio(
+          path: localPath,
+          label: track.label,
+          lang: track.lang,
+        );
+      } catch (error) {
+        if (!mounted) {
+          return;
+        }
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not load audio track: $error')),
+        );
+      }
+      return;
+    }
+
+    if (track.storageKey.isEmpty) {
+      return;
+    }
+
+    final Uri uri;
+    if (widget.target.sourceType == MediaSourceType.medeaServer) {
+      final client = widget.serverClient;
+      final storageId = widget.target.storageId;
+      if (client == null || storageId == null || storageId.isEmpty) {
+        return;
+      }
+      try {
+        uri = await client.getStreamUrl(storageId, track.storageKey);
+      } on MedeaServerException catch (error) {
+        if (!mounted) {
+          return;
+        }
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Could not load audio track: ${error.message}'),
+          ),
+        );
+        return;
+      }
+    } else {
+      final client = widget.s3;
+      if (client == null) {
+        return;
+      }
+      uri = client.presignGetUrl(
+        track.storageKey,
+        expires: _presignLifetime,
+      );
+    }
+
+    try {
+      await _player.selectExternalAudio(
+        presignedAudioUrl: uri,
+        label: track.label,
+        lang: track.lang,
+      );
+    } catch (error) {
+      if (!mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not load audio track: $error')),
       );
     }
   }

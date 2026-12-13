@@ -18,6 +18,23 @@ const Set<String> _videoExtensions = <String>{
 /// Extensions treated as sidecar subtitle files.
 const Set<String> _subtitleExtensions = <String>{'srt', 'ass', 'ssa', 'vtt'};
 
+/// Extensions treated as external audio tracks.
+const Set<String> _audioExtensions = <String>{
+  'mka',
+  'm4a',
+  'aac',
+  'flac',
+  'opus',
+  'ac3',
+  'eac3',
+  'dts',
+  'mp3',
+  'ogg',
+};
+
+/// Extensions treated as folder artwork (`poster.*` / `backdrop.*`).
+const Set<String> _imageExtensions = <String>{'jpg', 'jpeg', 'png', 'webp'};
+
 /// Tokens stripped from a raw file stem when deriving a display title
 /// (release/quality/codec noise).
 const Set<String> _noiseTokens = <String>{
@@ -175,9 +192,13 @@ class EpisodeRef {
 /// [cleanMediaTitle]) so filename parsing is unit-testable without touching the
 /// filesystem.
 class LocalMediaSource {
-  const LocalMediaSource({required this.config});
+  const LocalMediaSource({required this.config, this.sourceId});
 
   final LocalSourceConfig config;
+
+  /// Registry source id tagged onto every scanned item so playback, progress and
+  /// metadata overrides route to the exact folder source it came from.
+  final String? sourceId;
 
   // ---------------------------------------------------------------------------
   // Scanning
@@ -185,9 +206,17 @@ class LocalMediaSource {
 
   /// Recursively scans the configured folders and returns a mixed list of local
   /// movies and grouped series (sorted by title).
-  Future<List<MediaItem>> scan() async {
+  ///
+  /// [overrides] maps item id to a stored metadata override; when present the
+  /// editable fields of the override are merged onto the scanned item while the
+  /// on-disk locations and episodes stay anchored to the real files.
+  Future<List<MediaItem>> scan({
+    Map<String, MediaItem> overrides = const <String, MediaItem>{},
+  }) async {
     final videos = <_VideoFile>[];
     final subtitlesByDir = <String, List<_SubFile>>{};
+    final audioByDir = <String, List<_SubFile>>{};
+    final artworkByDir = <String, _Artwork>{};
     final seenPaths = <String>{};
 
     for (final rawDirectory in config.directories) {
@@ -242,8 +271,35 @@ class LocalMediaSource {
             ext: extension,
           );
           subtitlesByDir.putIfAbsent(sub.dir, () => <_SubFile>[]).add(sub);
+        } else if (_audioExtensions.contains(extension)) {
+          final audio = _SubFile(
+            path: path,
+            name: _basename(path),
+            stem: _stem(path),
+            dir: _dirname(path),
+            ext: extension,
+          );
+          audioByDir.putIfAbsent(audio.dir, () => <_SubFile>[]).add(audio);
+        } else if (_imageExtensions.contains(extension)) {
+          final lowerStem = _stem(path).toLowerCase();
+          if (lowerStem == 'poster' || lowerStem == 'backdrop') {
+            final art = artworkByDir.putIfAbsent(
+              _dirname(path),
+              () => _Artwork(),
+            );
+            if (lowerStem == 'poster') {
+              art.posterPath ??= path;
+            } else {
+              art.backdropPath ??= path;
+            }
+          }
         }
       }
+    }
+
+    final videoCountByDir = <String, int>{};
+    for (final video in videos) {
+      videoCountByDir[video.dir] = (videoCountByDir[video.dir] ?? 0) + 1;
     }
 
     final movies = <MediaItem>[];
@@ -251,13 +307,48 @@ class LocalMediaSource {
 
     for (final video in videos) {
       final ref = parseEpisodeInfo(video.stem);
-      final subtitles = _matchSubtitles(
-        video,
-        subtitlesByDir[video.dir] ?? const <_SubFile>[],
-      );
+      final count = videoCountByDir[video.dir] ?? 1;
+      final artwork = _artworkFor(video, artworkByDir);
+      final subtitles = <SubtitleTrack>[
+        for (final match in _matchSidecar(
+          video,
+          ref,
+          _sidecarCandidates(
+            subtitlesByDir,
+            video.dir,
+            'subtitles',
+            legacySubs: true,
+          ),
+          count,
+        ))
+          SubtitleTrack(
+            id: 'local_sub_${_hash(match.file.path)}',
+            lang: match.lang,
+            label: match.label,
+            format: match.file.ext,
+            storageKey: '',
+            localPath: match.file.path,
+          ),
+      ];
+      final audioTracks = <AudioTrack>[
+        for (final match in _matchSidecar(
+          video,
+          ref,
+          _sidecarCandidates(audioByDir, video.dir, 'audio'),
+          count,
+        ))
+          AudioTrack(
+            id: 'local_audio_${_hash(match.file.path)}',
+            lang: match.lang,
+            label: match.label,
+            format: match.file.ext,
+            storageKey: '',
+            localPath: match.file.path,
+          ),
+      ];
 
       if (ref == null) {
-        movies.add(_movieFrom(video, subtitles));
+        movies.add(_movieFrom(video, subtitles, audioTracks, artwork));
         continue;
       }
 
@@ -268,21 +359,60 @@ class LocalMediaSource {
         () => _SeriesGroup(title: title),
       );
       group.episodes.add(
-        _EpisodeVideo(video: video, ref: ref, subtitles: subtitles),
+        _EpisodeVideo(
+          video: video,
+          ref: ref,
+          subtitles: subtitles,
+          audioTracks: audioTracks,
+        ),
       );
+      group.artwork ??= artwork;
     }
 
     final items = <MediaItem>[
       ...movies,
       for (final group in groups.values) _seriesFrom(group),
     ];
-    items.sort(
+    final merged = <MediaItem>[
+      for (final item in items) _applyOverride(item, overrides[item.id]),
+    ];
+    merged.sort(
       (a, b) => a.title.toLowerCase().compareTo(b.title.toLowerCase()),
     );
-    return items;
+    return merged;
   }
 
-  MediaItem _movieFrom(_VideoFile video, List<SubtitleTrack> subtitles) {
+  /// Overlays the editable fields of [override] onto [base], preserving every
+  /// file-system field (paths, episodes, source id) from the real scan.
+  MediaItem _applyOverride(MediaItem base, MediaItem? override) {
+    if (override == null) {
+      return base;
+    }
+    final posterOverridden =
+        override.posterKey != null || override.posterUrl != null;
+    final backdropOverridden =
+        override.backdropKey != null || override.backdropUrl != null;
+    return base.copyWith(
+      libraryId: override.libraryId,
+      title: override.title,
+      originalTitle: override.originalTitle,
+      overview: override.overview,
+      year: override.year,
+      rating: override.rating,
+      genres: override.genres,
+      posterKey: posterOverridden ? override.posterKey : base.posterKey,
+      posterUrl: posterOverridden ? override.posterUrl : base.posterUrl,
+      backdropKey: backdropOverridden ? override.backdropKey : base.backdropKey,
+      backdropUrl: backdropOverridden ? override.backdropUrl : base.backdropUrl,
+    );
+  }
+
+  MediaItem _movieFrom(
+    _VideoFile video,
+    List<SubtitleTrack> subtitles,
+    List<AudioTrack> audioTracks,
+    _Artwork? artwork,
+  ) {
     final cleaned = cleanMediaTitle(video.stem);
     final title = cleaned.isEmpty
         ? (video.stem.isEmpty ? video.name : video.stem)
@@ -299,16 +429,18 @@ class LocalMediaSource {
       genres: const <String>[],
       tmdbId: null,
       anilistId: null,
-      posterKey: null,
-      backdropKey: null,
+      posterKey: artwork?.posterPath,
+      backdropKey: artwork?.backdropPath,
       storageKey: null,
       fileName: video.name,
       sizeBytes: video.size,
       subtitles: subtitles,
+      audioTracks: audioTracks,
       episodes: const <EpisodeItem>[],
       addedAt: video.modified.toUtc().toIso8601String(),
       sourceType: MediaSourceType.local,
       localFilePath: video.path,
+      sourceId: sourceId,
     );
   }
 
@@ -343,8 +475,8 @@ class LocalMediaSource {
       genres: const <String>[],
       tmdbId: null,
       anilistId: null,
-      posterKey: null,
-      backdropKey: null,
+      posterKey: group.artwork?.posterPath,
+      backdropKey: group.artwork?.backdropPath,
       storageKey: null,
       fileName: null,
       sizeBytes: null,
@@ -353,6 +485,7 @@ class LocalMediaSource {
       addedAt: newest.toUtc().toIso8601String(),
       sourceType: MediaSourceType.local,
       localFilePath: episodes.first.localFilePath,
+      sourceId: sourceId,
     );
   }
 
@@ -371,6 +504,7 @@ class LocalMediaSource {
       sizeBytes: entry.video.size,
       durationSec: null,
       subtitles: entry.subtitles,
+      audioTracks: entry.audioTracks,
       addedAt: entry.video.modified.toUtc().toIso8601String(),
       localFilePath: entry.video.path,
     );
@@ -388,35 +522,97 @@ class LocalMediaSource {
     return video.stem;
   }
 
-  List<SubtitleTrack> _matchSubtitles(
+  /// Collects sidecar candidates for [dir], plus an optional nested
+  /// `subtitles/` / `audio/` subfolder (and the legacy `subs/` folder for
+  /// subtitles).
+  List<_SubFile> _sidecarCandidates(
+    Map<String, List<_SubFile>> byDir,
+    String dir,
+    String subfolder, {
+    bool legacySubs = false,
+  }) {
+    final out = <_SubFile>[];
+    void add(String key) {
+      final list = byDir[key];
+      if (list != null) {
+        out.addAll(list);
+      }
+    }
+
+    add(dir);
+    add('$dir/$subfolder');
+    if (legacySubs) {
+      add('$dir/subs');
+    }
+    return out;
+  }
+
+  /// Matches sidecar files (subtitles or audio) to [video].
+  ///
+  /// Recognises an episode prefix (`e02_` / `e02.`), the full video stem, or —
+  /// when the folder holds a single video — treats the whole stem as the
+  /// language token. This supports both flat sidecars and the nested
+  /// `subtitles/` and `audio/` folders used by the v2.0.0 layout.
+  List<_MatchedSidecar> _matchSidecar(
     _VideoFile video,
+    EpisodeRef? ref,
     List<_SubFile> candidates,
+    int videoCountInDir,
   ) {
-    final tracks = <SubtitleTrack>[];
+    final matched = <_MatchedSidecar>[];
+    final seen = <String>{};
     final videoStem = video.stem.toLowerCase();
-    for (final sub in candidates) {
-      final subStem = sub.stem.toLowerCase();
-      final String suffix;
-      if (subStem == videoStem) {
+    final episodePrefix = ref == null
+        ? null
+        : 'e${ref.episode.toString().padLeft(2, '0')}';
+    for (final file in candidates) {
+      if (!seen.add(file.path)) {
+        continue;
+      }
+      final stem = file.stem.toLowerCase();
+      final String? suffix;
+      if (episodePrefix != null && stem.startsWith('${episodePrefix}_')) {
+        suffix = stem.substring(episodePrefix.length + 1);
+      } else if (episodePrefix != null && stem.startsWith('$episodePrefix.')) {
+        suffix = stem.substring(episodePrefix.length + 1);
+      } else if (stem == videoStem) {
         suffix = '';
-      } else if (subStem.startsWith('$videoStem.')) {
-        suffix = sub.stem.substring(video.stem.length + 1);
+      } else if (stem.startsWith('$videoStem.')) {
+        suffix = stem.substring(videoStem.length + 1);
+      } else if (videoCountInDir <= 1) {
+        suffix = stem;
       } else {
         continue;
       }
       final language = _describeLanguage(suffix);
-      tracks.add(
-        SubtitleTrack(
-          id: 'local_sub_${_hash(sub.path)}',
+      matched.add(
+        _MatchedSidecar(
+          file: file,
           lang: language.$1,
           label: language.$2,
-          format: sub.ext,
-          storageKey: '',
-          localPath: sub.path,
         ),
       );
     }
-    return tracks;
+    return matched;
+  }
+
+  /// Resolves the `poster.*` / `backdrop.*` artwork for [video].
+  ///
+  /// Movies keep artwork in their own folder; series/anime keep it in the
+  /// series root, i.e. the parent of the `season-<NN>` directory.
+  _Artwork? _artworkFor(_VideoFile video, Map<String, _Artwork> byDir) {
+    final direct = byDir[video.dir];
+    if (direct != null && direct.hasAny) {
+      return direct;
+    }
+    final parent = _dirname(video.dir);
+    if (parent.isNotEmpty && parent != video.dir) {
+      final up = byDir[parent];
+      if (up != null && up.hasAny) {
+        return up;
+      }
+    }
+    return null;
   }
 
   // ---------------------------------------------------------------------------
@@ -635,6 +831,7 @@ class _SeriesGroup {
 
   final String title;
   final List<_EpisodeVideo> episodes = <_EpisodeVideo>[];
+  _Artwork? artwork;
 }
 
 class _EpisodeVideo {
@@ -642,9 +839,34 @@ class _EpisodeVideo {
     required this.video,
     required this.ref,
     required this.subtitles,
+    required this.audioTracks,
   });
 
   final _VideoFile video;
   final EpisodeRef ref;
   final List<SubtitleTrack> subtitles;
+  final List<AudioTrack> audioTracks;
+}
+
+/// Sidecar `poster.*` / `backdrop.*` artwork discovered in a folder.
+class _Artwork {
+  _Artwork();
+
+  String? posterPath;
+  String? backdropPath;
+
+  bool get hasAny => posterPath != null || backdropPath != null;
+}
+
+/// A sidecar file matched to a video with its resolved language metadata.
+class _MatchedSidecar {
+  const _MatchedSidecar({
+    required this.file,
+    required this.lang,
+    required this.label,
+  });
+
+  final _SubFile file;
+  final String lang;
+  final String label;
 }

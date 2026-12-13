@@ -26,7 +26,7 @@ void main() {
           expect(request.url.host, 'api.opensubtitles.com');
           expect(request.url.path, endsWith('/subtitles'));
           expect(request.headers['Api-Key'], 'test-key');
-          expect(request.headers['User-Agent'], 'Medea v1.1.0');
+          expect(request.headers['User-Agent'], 'Medea v2.0.0');
           expect(request.headers['Accept'], 'application/json');
 
           final query = request.url.queryParameters;
@@ -178,7 +178,7 @@ void main() {
           if (request.method == 'POST' &&
               request.url.path.endsWith('/download')) {
             expect(request.headers['Api-Key'], 'test-key');
-            expect(request.headers['User-Agent'], 'Medea v1.1.0');
+            expect(request.headers['User-Agent'], 'Medea v2.0.0');
             expect(
               request.headers['Content-Type'],
               contains('application/json'),

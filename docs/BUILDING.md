@@ -11,7 +11,7 @@ with the right SDKs.
 Install the native toolchain and libraries:
 
 ```fish
-sudo pacman -S --needed base-devel clang cmake ninja pkgconf gtk3 mpv libsecret git
+sudo pacman -S --needed base-devel clang cmake ninja pkgconf gtk3 mpv libsecret git go
 ```
 
 Install the **Flutter SDK** (stable) and put it on your `PATH`. This repository
@@ -190,20 +190,47 @@ cd ~/My_Codes/medea/packaging/arch
 makepkg -f
 ```
 
-This produces `medea-1.1.0-1-x86_64.pkg.tar.zst`, installable with:
+This produces `medea-2.0.0-1-x86_64.pkg.tar.zst`, installable with:
 
 ```fish
-sudo pacman -U medea-1.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U medea-2.0.0-1-x86_64.pkg.tar.zst
 ```
 
-`PKGBUILD.aur-bin` is a ready-to-publish AUR template for `medea-bin`; fill in
-`YOUR_GITHUB_USER` and replace the `SKIP` checksum with the SHA-256 of the
-uploaded release tarball before publishing.
+`PKGBUILD.aur-bin` is a ready-to-publish AUR template for `medea-bin`; it already
+points at `Sandipan04/medea`, so replace the `SKIP` checksum with the SHA-256 of
+the uploaded release tarball before publishing.
 
-### One-command release
+---
 
-Build everything — Linux tarball, Arch package, Android APKs and
-`SHA256SUMS.txt` — with the release script:
+## 7. Building the Medea Hub Server
+
+The optional hub server is a single static Go binary (no cgo):
+
+```fish
+cd ~/My_Codes/medea/server
+set -x CGO_ENABLED 0
+set -x GOOS linux
+set -x GOARCH amd64   # or arm64
+and go build -trimpath -ldflags "-s -w -X main.version=2.0.0" -o medea-server ./cmd/medea-server
+```
+
+Run it directly (`./medea-server`), create an admin with
+`./medea-server create-admin --username admin --password …`, and point the app at
+it as a **Medea Hub Server** source. Verify the server before shipping:
+
+```fish
+cd ~/My_Codes/medea/server; and go test ./...
+```
+
+For a one-line install on a remote VM, use `server/install.sh` (see
+[docs/SERVER_SETUP.md](SERVER_SETUP.md)).
+
+---
+
+## 8. One-command release
+
+Build everything — Linux tarball, Arch package, Android APKs, both static
+`medea-server` binaries and `SHA256SUMS.txt` — with the release script:
 
 ```fish
 cd ~/My_Codes/medea/packaging
@@ -214,20 +241,22 @@ Artifacts land in `dist/`:
 
 ```
 dist/
-├── medea-v1.1.0-linux-x86_64.tar.gz
-├── medea-1.1.0-1-x86_64.pkg.tar.zst
-├── medea-v1.1.0-android-arm64.apk
-├── medea-v1.1.0-android-universal.apk
+├── medea-v2.0.0-linux-x86_64.tar.gz
+├── medea-2.0.0-1-x86_64.pkg.tar.zst
+├── medea-v2.0.0-android-arm64.apk
+├── medea-v2.0.0-android-universal.apk
+├── medea-server-linux-amd64
+├── medea-server-linux-arm64
 └── SHA256SUMS.txt
 ```
 
-Upload these to the GitHub release tagged `v1.1.0`. The script reads `pkgver`
+Upload these to the GitHub release tagged `v2.0.0`. The script reads `pkgver`
 and `pkgrel` directly from `packaging/arch/PKGBUILD`, so bumping it there (and
 in `app/pubspec.yaml`) is all that is required for the next release.
 
 ---
 
-## 7. Repository hygiene
+## 9. Repository hygiene
 
 Before committing:
 

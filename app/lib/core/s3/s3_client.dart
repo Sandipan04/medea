@@ -7,6 +7,17 @@ import 'package:http/http.dart' as http;
 import '../config/s3_config.dart';
 import 'sigv4_signer.dart';
 
+/// A listed S3 object: its key and byte size.
+class S3ObjectInfo {
+  const S3ObjectInfo(this.key, this.size);
+
+  /// Full object key.
+  final String key;
+
+  /// Object size in bytes as reported by `ListObjectsV2`.
+  final int size;
+}
+
 /// Error thrown when S3 returns a non-success response.
 class S3Exception implements Exception {
   S3Exception(this.statusCode, this.message, [this.body = '']);
@@ -184,6 +195,90 @@ class S3Client {
     return keys;
   }
 
+  /// Lists objects under [prefix] together with their byte sizes using
+  /// `ListObjectsV2`.
+  ///
+  /// Follows `NextContinuationToken` pagination and returns every object. This
+  /// backs per-endpoint usage calculations.
+  Future<List<S3ObjectInfo>> listObjectsWithSize(String prefix) async {
+    final objects = <S3ObjectInfo>[];
+    String? continuationToken;
+
+    do {
+      final query = <String, String>{
+        'list-type': '2',
+        'prefix': prefix,
+        if (continuationToken != null && continuationToken.isNotEmpty)
+          'continuation-token': continuationToken,
+      };
+      final uri = _signer.buildUri('', query: query);
+      final response = await _send(
+        'GET',
+        uri,
+        headers: _signedHeaders(method: 'GET', key: '', query: query),
+      );
+      _ensureSuccess(response, prefix);
+
+      final body = utf8.decode(response.bodyBytes);
+      objects.addAll(parseObjectSizes(body));
+
+      if (!parseIsTruncated(body)) {
+        break;
+      }
+      continuationToken = parseContinuationToken(body);
+    } while (continuationToken != null && continuationToken.isNotEmpty);
+
+    return objects;
+  }
+
+  /// Sums the byte size of every object under [prefix].
+  Future<int> totalObjectBytes(String prefix) async {
+    final objects = await listObjectsWithSize(prefix);
+    var total = 0;
+    for (final object in objects) {
+      total += object.size;
+    }
+    return total;
+  }
+
+  /// Streams [key] straight to [destination] without buffering the whole object
+  /// in memory.
+  ///
+  /// Returns the number of bytes written, or `-1` when the object is missing
+  /// (HTTP 404). A presigned GET URL is reused so no re-signing is needed for
+  /// large downloads.
+  Future<int> downloadToFile(
+    String key,
+    File destination, {
+    void Function(int received, int? total)? onProgress,
+  }) async {
+    final uri = presignGetUrl(key);
+    final request = http.Request('GET', uri);
+    final streamed = await _http.send(request);
+    if (streamed.statusCode == 404) {
+      return -1;
+    }
+    if (streamed.statusCode != 200) {
+      final body = await streamed.stream.bytesToString();
+      throw S3Exception(streamed.statusCode, 'Download for "$key" failed', body);
+    }
+
+    final total = streamed.contentLength;
+    final sink = destination.openWrite();
+    var received = 0;
+    try {
+      await for (final chunk in streamed.stream) {
+        sink.add(chunk);
+        received += chunk.length;
+        onProgress?.call(received, total);
+      }
+      await sink.flush();
+    } finally {
+      await sink.close();
+    }
+    return received;
+  }
+
   // ---------------------------------------------------------------------------
   // Lightweight XML parsing helpers (ListObjectsV2)
   // ---------------------------------------------------------------------------
@@ -195,6 +290,27 @@ class S3Client {
       keys.add(_xmlUnescape(match.group(1) ?? ''));
     }
     return keys;
+  }
+
+  /// Parses every `<Contents>` block into a key/size pair.
+  ///
+  /// Sizes default to `0` when the `<Size>` element is missing.
+  static List<S3ObjectInfo> parseObjectSizes(String xml) {
+    final objects = <S3ObjectInfo>[];
+    for (final block in RegExp(
+      r'<Contents>([\s\S]*?)</Contents>',
+    ).allMatches(xml)) {
+      final content = block.group(1) ?? '';
+      final keyMatch = RegExp(r'<Key>([\s\S]*?)</Key>').firstMatch(content);
+      if (keyMatch == null) {
+        continue;
+      }
+      final key = _xmlUnescape(keyMatch.group(1) ?? '');
+      final sizeMatch = RegExp(r'<Size>(\d+)</Size>').firstMatch(content);
+      final size = int.tryParse(sizeMatch?.group(1) ?? '') ?? 0;
+      objects.add(S3ObjectInfo(key, size));
+    }
+    return objects;
   }
 
   /// Reads `<IsTruncated>true|false</IsTruncated>`; defaults to `false`.

@@ -12,6 +12,7 @@ import '../../core/metadata/anilist_client.dart';
 import '../../core/metadata/metadata_models.dart';
 import '../../core/metadata/tmdb_client.dart';
 import '../../core/s3/s3_client.dart';
+import '../../core/sources/storage_usage.dart';
 import 'upload_paths.dart';
 
 /// How a new upload relates to the library.
@@ -42,6 +43,7 @@ class UploaderScreen extends StatefulWidget {
     required this.repository,
     this.tmdbReadToken,
     this.httpClient,
+    this.maxStorageBytes,
   });
 
   /// S3 client used for object uploads.
@@ -55,6 +57,10 @@ class UploaderScreen extends StatefulWidget {
 
   /// Optional HTTP client for artwork downloads (injectable for tests).
   final http.Client? httpClient;
+
+  /// Optional per-endpoint quota in bytes. When set, an upload that would
+  /// exceed it is blocked with a clear error before any bytes are sent.
+  final int? maxStorageBytes;
 
   @override
   State<UploaderScreen> createState() => _UploaderScreenState();
@@ -467,6 +473,26 @@ class _UploaderScreenState extends State<UploaderScreen> {
     final episodeNumber = _parseInt(_episodeController.text, fallback: 1);
     final videoLength = await videoFile.length();
 
+    final maxBytes = widget.maxStorageBytes;
+    if (maxBytes != null && maxBytes > 0) {
+      try {
+        final used = await widget.s3.totalObjectBytes('');
+        ensureStorageCapacity(
+          label: 'this bucket',
+          usedBytes: used,
+          incomingBytes: videoLength,
+          maxStorageBytes: maxBytes,
+        );
+      } on StorageQuotaExceededException catch (error) {
+        if (mounted) {
+          setState(() => _error = error.message);
+        }
+        return;
+      } catch (_) {
+        // A transient listing failure must not block an otherwise valid upload.
+      }
+    }
+
     setState(() {
       _uploading = true;
       _error = null;
@@ -508,9 +534,9 @@ class _UploaderScreenState extends State<UploaderScreen> {
         final seriesId = series.id;
         _setStage('Uploading video…');
         final videoKey = episodeVideoKey(
+          series.libraryId,
           seriesId,
           season,
-          episodeNumber,
           videoName,
         );
         await widget.s3.uploadFileMultipart(
@@ -524,8 +550,10 @@ class _UploaderScreenState extends State<UploaderScreen> {
         subtitles.addAll(
           await _uploadSubtitles(
             builder: (pending) => episodeSubtitleKey(
+              series.libraryId,
               seriesId,
               season,
+              episodeNumber,
               pending.lang,
               pending.fileName,
             ),
@@ -557,13 +585,15 @@ class _UploaderScreenState extends State<UploaderScreen> {
         updatedItem = series.copyWith(episodes: episodes);
       } else {
         final id = generateItemId(title);
+        final folder =
+            _isMovie ? itemFolder('movies', id) : itemFolder(_libraryId, id);
         String? poster;
         String? backdrop;
         if (_posterUrlController.text.trim().isNotEmpty) {
           _setStage('Uploading artwork…');
           poster = await _uploadImage(
             _posterUrlController.text.trim(),
-            id,
+            folder,
             true,
           );
         }
@@ -571,7 +601,7 @@ class _UploaderScreenState extends State<UploaderScreen> {
           _setStage('Uploading artwork…');
           backdrop = await _uploadImage(
             _backdropUrlController.text.trim(),
-            id,
+            folder,
             false,
           );
         }
@@ -579,7 +609,7 @@ class _UploaderScreenState extends State<UploaderScreen> {
         _setStage('Uploading video…');
         final effectiveVideoKey = _isMovie
             ? movieVideoKey(id, videoName)
-            : episodeVideoKey(id, season, episodeNumber, videoName);
+            : episodeVideoKey(_libraryId, id, season, videoName);
         await widget.s3.uploadFileMultipart(
           effectiveVideoKey,
           videoFile,
@@ -593,8 +623,10 @@ class _UploaderScreenState extends State<UploaderScreen> {
             builder: (pending) => _isMovie
                 ? movieSubtitleKey(id, pending.lang, pending.fileName)
                 : episodeSubtitleKey(
+                    _libraryId,
                     id,
                     season,
+                    episodeNumber,
                     pending.lang,
                     pending.fileName,
                   ),
@@ -704,7 +736,7 @@ class _UploaderScreenState extends State<UploaderScreen> {
     setState(() => _stage = stage);
   }
 
-  Future<String?> _uploadImage(String url, String id, bool isPoster) async {
+  Future<String?> _uploadImage(String url, String folder, bool isPoster) async {
     final uri = Uri.tryParse(url);
     if (uri == null || !uri.hasScheme) {
       throw FormatException('Invalid image URL: $url');
@@ -717,7 +749,8 @@ class _UploaderScreenState extends State<UploaderScreen> {
     }
     final bytes = response.bodyBytes;
     final ext = inferImageExtension(uri, bytes);
-    final key = isPoster ? posterKey(id, ext) : backdropKey(id, ext);
+    final name = isPoster ? 'poster' : 'backdrop';
+    final key = '$folder/$name.$ext';
     await widget.s3.putObject(key, bytes, contentType: imageContentType(ext));
     return key;
   }

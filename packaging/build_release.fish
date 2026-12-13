@@ -6,6 +6,8 @@
 #   medea-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst   (Arch package)
 #   medea-v<pkgver>-android-arm64.apk            (arm64-v8a APK)
 #   medea-v<pkgver>-android-universal.apk        (universal APK)
+#   medea-server-linux-amd64                    (static Go server, amd64)
+#   medea-server-linux-arm64                    (static Go server, arm64)
 #   SHA256SUMS.txt                               (checksums for all of the above)
 #
 # The version is parsed from packaging/arch/PKGBUILD, so bumping pkgver there
@@ -15,6 +17,7 @@
 #   * Flutter on PATH (development/flutter/bin).
 #   * Android SDK configured for `flutter build apk`.
 #   * makepkg from base-devel (Arch Linux).
+#   * Go toolchain for the static server binaries.
 #
 # Run from anywhere:
 #   ./packaging/build_release.fish
@@ -63,7 +66,7 @@ mkdir -p $dist
 
 # --- 1. Linux release build ------------------------------------------------
 echo ""
-echo "==> [1/6] Building Linux release ..."
+echo "==> [1/7] Building Linux release ..."
 pushd $app_dir
 or exit 1
 flutter build linux --release
@@ -76,7 +79,7 @@ popd
 
 # --- 2. Android release builds ---------------------------------------------
 echo ""
-echo "==> [2/6] Building Android APKs (split-per-abi + universal) ..."
+echo "==> [2/7] Building Android APKs (split-per-abi + universal) ..."
 pushd $app_dir
 or exit 1
 flutter build apk --release --split-per-abi
@@ -95,7 +98,7 @@ popd
 
 # --- 3. Linux portable tarball ---------------------------------------------
 echo ""
-echo "==> [3/6] Packaging Linux tarball ..."
+echo "==> [3/7] Packaging Linux tarball ..."
 set -l bundle $app_dir/build/linux/x64/release/bundle
 if not test -d $bundle
     echo "error: Linux bundle not found: $bundle" >&2
@@ -119,7 +122,7 @@ echo "    -> $dist/$tarname.tar.gz"
 
 # --- 4. Arch package via makepkg -------------------------------------------
 echo ""
-echo "==> [4/6] Building Arch package (makepkg -f) ..."
+echo "==> [4/7] Building Arch package (makepkg -f) ..."
 if not command -q makepkg
     echo "error: makepkg not found (install the 'base-devel' group)" >&2
     exit 1
@@ -143,7 +146,7 @@ echo "    -> $dist/medea-$pkgver-$pkgrel-$arch.pkg.tar.zst"
 
 # --- 5. Collect APKs -------------------------------------------------------
 echo ""
-echo "==> [5/6] Collecting Android APKs ..."
+echo "==> [5/7] Collecting Android APKs ..."
 set -l apk_dir $app_dir/build/app/outputs/flutter-apk
 set -l arm64_apk $apk_dir/app-arm64-v8a-release.apk
 set -l universal_apk $apk_dir/app-release.apk
@@ -158,9 +161,38 @@ cp -f $universal_apk $dist/medea-v$pkgver-android-universal.apk
 echo "    -> $dist/medea-v$pkgver-android-arm64.apk"
 echo "    -> $dist/medea-v$pkgver-android-universal.apk"
 
-# --- 6. SHA256SUMS ---------------------------------------------------------
+# --- 6. Static Go server binaries ------------------------------------------
 echo ""
-echo "==> [6/6] Generating checksums ..."
+echo "==> [6/7] Building static Go server binaries (amd64 + arm64) ..."
+set -l server_dir $root/server
+if not test -d $server_dir
+    echo "error: server directory not found: $server_dir" >&2
+    exit 1
+end
+if not command -q go
+    echo "error: 'go' not found on PATH (required for medea-server builds)" >&2
+    exit 1
+end
+pushd $server_dir
+or exit 1
+for goarch in amd64 arm64
+    set -lx CGO_ENABLED 0
+    set -lx GOOS linux
+    set -lx GOARCH $goarch
+    go build -trimpath -ldflags "-s -w -X main.version=$pkgver" \
+        -o $dist/medea-server-linux-$goarch ./cmd/medea-server
+    or begin
+        echo "error: go build for linux/$goarch failed" >&2
+        popd
+        exit 1
+    end
+    echo "    -> $dist/medea-server-linux-$goarch"
+end
+popd
+
+# --- 7. SHA256SUMS ---------------------------------------------------------
+echo ""
+echo "==> [7/7] Generating checksums ..."
 pushd $dist
 or exit 1
 sha256sum \
@@ -168,6 +200,8 @@ sha256sum \
     medea-$pkgver-$pkgrel-$arch.pkg.tar.zst \
     medea-v$pkgver-android-arm64.apk \
     medea-v$pkgver-android-universal.apk \
+    medea-server-linux-amd64 \
+    medea-server-linux-arm64 \
     > SHA256SUMS.txt
 set -l sums_status $status
 popd

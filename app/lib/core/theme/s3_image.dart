@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:http/http.dart' as http;
 import 'package:material_ui/material_ui.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -22,6 +23,7 @@ class S3ImageCache {
   static final S3ImageCache instance = S3ImageCache._();
 
   final Map<String, Future<File?>> _inflight = <String, Future<File?>>{};
+  final http.Client _http = http.Client();
   Directory? _directory;
 
   /// Returns a local [File] for [objectKey], downloading it when needed.
@@ -90,6 +92,60 @@ class S3ImageCache {
       return null;
     }
   }
+
+  /// Returns a local [File] for a presigned [url], downloading it when needed.
+  ///
+  /// [cacheKey] is the stable identity of the image (typically the object key),
+  /// so an expiring presigned URL never forces a re-download. Falls back to
+  /// `null` on network or filesystem failure, in which case the caller shows a
+  /// fallback icon.
+  Future<File?> resolveUrl(String url, String cacheKey) async {
+    if (url.isEmpty || cacheKey.isEmpty) {
+      return null;
+    }
+
+    final File file;
+    try {
+      file = await _fileFor(cacheKey);
+    } catch (error) {
+      debugPrint('S3ImageCache: cache directory unavailable: $error');
+      return null;
+    }
+
+    if (await file.exists()) {
+      return file;
+    }
+
+    final pending = _inflight[cacheKey];
+    if (pending != null) {
+      return pending;
+    }
+
+    final future = _downloadUrl(url, file);
+    _inflight[cacheKey] = future;
+    try {
+      return await future;
+    } finally {
+      _inflight.remove(cacheKey);
+    }
+  }
+
+  Future<File?> _downloadUrl(String url, File file) async {
+    try {
+      final response = await _http.get(Uri.parse(url));
+      if (response.statusCode != 200 || response.bodyBytes.isEmpty) {
+        debugPrint(
+          'S3ImageCache: HTTP ${response.statusCode} for presigned image',
+        );
+        return null;
+      }
+      await file.writeAsBytes(response.bodyBytes, flush: true);
+      return file;
+    } catch (error) {
+      debugPrint('S3ImageCache: failed to download presigned image: $error');
+      return null;
+    }
+  }
 }
 
 /// A poster/backdrop image resolved from a private Garage bucket and cached on
@@ -103,6 +159,7 @@ class S3Image extends StatefulWidget {
     super.key,
     required this.s3,
     required this.objectKey,
+    this.imageUrl,
     this.cacheWidth,
     this.fit = BoxFit.cover,
     this.width,
@@ -118,6 +175,11 @@ class S3Image extends StatefulWidget {
 
   /// Bucket key such as `assets/posters/<id>.jpg`. `null` renders the fallback.
   final String? objectKey;
+
+  /// Optional presigned HTTP(S) URL (Medea server mode). When present it takes
+  /// precedence over [s3]/[objectKey] and is fetched over plain HTTP into the
+  /// same disk cache, keyed by the stable [objectKey] (or the URL path).
+  final String? imageUrl;
 
   /// Pixel width passed to the decoder to keep memory low.
   final int? cacheWidth;
@@ -154,14 +216,46 @@ class _S3ImageState extends State<S3Image> {
   void didUpdateWidget(covariant S3Image oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.objectKey != widget.objectKey ||
+        oldWidget.imageUrl != widget.imageUrl ||
         !identical(oldWidget.s3, widget.s3)) {
       _load();
     }
   }
 
   Future<void> _load() async {
+    final rawUrl = widget.imageUrl;
     final key = widget.objectKey;
-    if (key == null || key.isEmpty) {
+
+    // Locally scanned items store an absolute path (or `file://` URI) in the
+    // key field for a `poster.jpg` / `backdrop.jpg` found next to the video.
+    // Render it straight from disk without touching the S3 cache.
+    if (key != null && _isLocalFilePath(key)) {
+      final path = key.startsWith('file://')
+          ? Uri.tryParse(key)?.toFilePath() ?? key
+          : key;
+      final file = File(path);
+      final exists = await file.exists();
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _file = exists ? file : null;
+        _loading = false;
+      });
+      return;
+    }
+
+    // Some sources (e.g. an external TMDB/AniList image persisted for a Raw S3
+    // or Medea Server item) store an absolute `http(s)://` URL in the key
+    // field. Treat it as a direct URL rather than an S3 object key so it is
+    // fetched over plain HTTP instead of being handed to the S3 client.
+    final keyIsHttp = key != null && _isHttpUrl(key);
+    final url = (rawUrl != null && rawUrl.isNotEmpty)
+        ? rawUrl
+        : (keyIsHttp ? key : null);
+
+    final hasUrl = url != null && url.isNotEmpty;
+    if (!hasUrl && (key == null || key.isEmpty)) {
       if (mounted) {
         setState(() {
           _file = null;
@@ -174,17 +268,24 @@ class _S3ImageState extends State<S3Image> {
     if (mounted) {
       setState(() => _loading = true);
     }
-    final client = widget.s3;
-    if (client == null) {
-      if (mounted) {
-        setState(() {
-          _file = null;
-          _loading = false;
-        });
+
+    File? file;
+    if (hasUrl) {
+      file = await S3ImageCache.instance.resolveUrl(url, _cacheKeyFor(url));
+    } else {
+      final client = widget.s3;
+      if (client == null) {
+        if (mounted) {
+          setState(() {
+            _file = null;
+            _loading = false;
+          });
+        }
+        return;
       }
-      return;
+      file = await S3ImageCache.instance.resolve(client, key!);
     }
-    final file = await S3ImageCache.instance.resolve(client, key);
+
     if (!mounted) {
       return;
     }
@@ -192,6 +293,28 @@ class _S3ImageState extends State<S3Image> {
       _file = file;
       _loading = false;
     });
+  }
+
+  /// A stable cache key: the object key when it is a real S3 key, otherwise the
+  /// URL path (without the expiring query string). External `http(s)` URLs use
+  /// the path so a changed query string never causes a re-download.
+  String _cacheKeyFor(String url) {
+    final key = widget.objectKey;
+    if (key != null && key.isNotEmpty && !_isHttpUrl(key)) {
+      return key;
+    }
+    final uri = Uri.tryParse(url);
+    return uri?.path ?? url;
+  }
+
+  static bool _isHttpUrl(String value) {
+    return value.startsWith('http://') || value.startsWith('https://');
+  }
+
+  static bool _isLocalFilePath(String value) {
+    return value.startsWith('/') ||
+        value.startsWith('file://') ||
+        RegExp(r'^[A-Za-z]:[\\/]').hasMatch(value);
   }
 
   @override

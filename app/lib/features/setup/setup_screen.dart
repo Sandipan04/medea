@@ -10,8 +10,14 @@ import '../../core/catalog/catalog_repository.dart';
 import '../../core/catalog/profile_models.dart';
 import '../../core/config/app_preferences_repository.dart';
 import '../../core/config/config_repository.dart';
+import '../../core/config/integrations_config.dart';
 import '../../core/config/s3_config.dart';
 import '../../core/s3/s3_client.dart';
+import '../../core/server/medea_server_client.dart';
+import '../../core/server/medea_server_config.dart';
+import '../../core/sources/source_models.dart';
+import '../../core/sources/source_registry.dart';
+import '../../core/theme/medea_theme.dart';
 
 /// Entry point for connecting to Garage S3 (settings) and for the zero-setup
 /// onboarding flow, where the user can start fully offline with local folders.
@@ -23,6 +29,16 @@ class SetupScreen extends StatefulWidget {
     this.onboarding = false,
     this.prefsRepository,
     this.catalogRepository,
+    this.serverClient,
+    this.serverConfig,
+    this.registry,
+    this.registryRepository,
+    this.integrations,
+    this.integrationsRepository,
+    this.onRegistryChanged,
+    this.accent,
+    this.onAccentChanged,
+    this.onOpenStorage,
   });
 
   /// Injectable repository, primarily for widget tests.
@@ -41,6 +57,39 @@ class SetupScreen extends StatefulWidget {
   /// Repository used to create the first profile during remote onboarding.
   final CatalogRepository? catalogRepository;
 
+  /// Client for the currently connected Medea Hub Server, used to sign out and
+  /// to drive the server onboarding flow. `null` until a server is connected.
+  final MedeaServerClient? serverClient;
+
+  /// The active server connection, when one is saved. `null` for local-only or
+  /// Raw S3 setups.
+  final MedeaServerConfig? serverConfig;
+
+  /// Current multi-source registry. When [registryRepository] is provided the
+  /// screen renders the redesigned settings layout instead of the legacy form.
+  final SourceRegistry? registry;
+
+  /// Persists the multi-source registry.
+  final SourceRegistryRepository? registryRepository;
+
+  /// App-wide TMDB / OpenSubtitles credentials.
+  final IntegrationsConfig? integrations;
+
+  /// Persists the app-wide integrations credentials.
+  final IntegrationsRepository? integrationsRepository;
+
+  /// Invoked after the registry changes so the host can refresh live clients.
+  final VoidCallback? onRegistryChanged;
+
+  /// Currently selected accent preset (reflects the live theme).
+  final MedeaAccent? accent;
+
+  /// Invoked when the user picks a different accent swatch.
+  final ValueChanged<MedeaAccent>? onAccentChanged;
+
+  /// Opens the Storage & Transfers screen. When `null` the entry is hidden.
+  final VoidCallback? onOpenStorage;
+
   @override
   State<SetupScreen> createState() => _SetupScreenState();
 }
@@ -54,6 +103,9 @@ class _SetupScreenState extends State<SetupScreen> {
   final _secretController = TextEditingController();
   final _tmdbController = TextEditingController();
   final _openSubtitlesController = TextEditingController();
+  final _serverUrlController = TextEditingController();
+  final _serverUsernameController = TextEditingController();
+  final _serverPasswordController = TextEditingController();
 
   late final ConfigRepository _repository;
 
@@ -76,12 +128,40 @@ class _SetupScreenState extends State<SetupScreen> {
   bool _connecting = false;
   String? _profileError;
 
+  bool _serverBusy = false;
+  String? _serverError;
+  String? _serverStatus;
+  bool? _serverNeedsSetup;
+  bool _signingOut = false;
+
+  // Redesigned settings state.
+  SourceRegistry _registry = SourceRegistry.empty();
+  IntegrationsConfig _integrations = IntegrationsConfig.empty;
+  _AddSourceMode _addMode = _AddSourceMode.none;
+  String? _editingId;
+  bool _savingIntegrations = false;
+  bool _obscureTmdb = true;
+  bool _obscureOpenSubtitles = true;
+
+  /// Profiles loaded per Raw S3 bucket id, shown in the Profiles & Account
+  /// section with Switch / Delete actions.
+  final Map<String, List<UserProfile>> _bucketProfiles =
+      <String, List<UserProfile>>{};
+
   @override
   void initState() {
     super.initState();
     _repository = widget.repository ?? ConfigRepository();
-    unawaited(_loadSavedConfig());
+    if (widget.registryRepository == null) {
+      unawaited(_loadSavedConfig());
+    } else {
+      _registry = widget.registry ?? SourceRegistry.empty();
+      _integrations = widget.integrations ?? IntegrationsConfig.empty;
+      _tmdbController.text = _integrations.tmdbReadToken ?? '';
+      _openSubtitlesController.text = _integrations.openSubtitlesApiKey ?? '';
+    }
     unawaited(_loadPrefs());
+    unawaited(_loadBucketProfiles());
   }
 
   @override
@@ -95,6 +175,9 @@ class _SetupScreenState extends State<SetupScreen> {
     _openSubtitlesController.dispose();
     _profileNameController.dispose();
     _profilePinController.dispose();
+    _serverUrlController.dispose();
+    _serverUsernameController.dispose();
+    _serverPasswordController.dispose();
     super.dispose();
   }
 
@@ -110,8 +193,6 @@ class _SetupScreenState extends State<SetupScreen> {
         _regionController.text = config.region;
         _accessKeyController.text = config.accessKeyId;
         _secretController.text = config.secretAccessKey;
-        _tmdbController.text = config.tmdbReadToken ?? '';
-        _openSubtitlesController.text = config.openSubtitlesApiKey ?? '';
       });
     } on ConfigStorageException catch (error) {
       if (!mounted) {
@@ -122,16 +203,12 @@ class _SetupScreenState extends State<SetupScreen> {
   }
 
   S3Config _configFromForm() {
-    final token = _tmdbController.text.trim();
-    final openSubtitlesKey = _openSubtitlesController.text.trim();
     return S3Config(
       endpoint: _endpointController.text,
       bucket: _bucketController.text.trim(),
       region: _regionController.text.trim(),
       accessKeyId: _accessKeyController.text.trim(),
       secretAccessKey: _secretController.text,
-      tmdbReadToken: token.isEmpty ? null : token,
-      openSubtitlesApiKey: openSubtitlesKey.isEmpty ? null : openSubtitlesKey,
     );
   }
 
@@ -312,7 +389,13 @@ class _SetupScreenState extends State<SetupScreen> {
     if (widget.onboarding) {
       return _buildOnboarding(context);
     }
+    if (widget.registryRepository != null) {
+      return _buildSettings(context);
+    }
+    return _buildLegacyForm(context);
+  }
 
+  Widget _buildLegacyForm(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     final busy = _saving || _testing;
 
@@ -330,6 +413,12 @@ class _SetupScreenState extends State<SetupScreen> {
                   children: [
                     _buildHeader(colors),
                     const SizedBox(height: 24),
+                    if (widget.serverConfig != null) ...<Widget>[
+                      _buildServerStatusCard(colors, widget.serverConfig!),
+                      const SizedBox(height: 20),
+                      const Divider(),
+                      const SizedBox(height: 20),
+                    ],
                     ..._s3FieldChildren(busy),
                     const SizedBox(height: 20),
                     _buildActions(busy),
@@ -400,6 +489,115 @@ class _SetupScreenState extends State<SetupScreen> {
         ),
       ],
     );
+  }
+
+  Widget _buildServerStatusCard(ColorScheme colors, MedeaServerConfig config) {
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: colors.primary.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: colors.primary.withValues(alpha: 0.35)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(Icons.dns_rounded, size: 22, color: colors.primary),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  'Medea Server',
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                    color: colors.onSurface,
+                  ),
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: colors.primary.withValues(alpha: 0.15),
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  config.role.toUpperCase(),
+                  style: TextStyle(
+                    fontSize: 10,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.6,
+                    color: colors.primary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          _serverInfoRow(colors, Icons.link_rounded, config.serverUrl),
+          const SizedBox(height: 6),
+          _serverInfoRow(
+            colors,
+            Icons.person_outline_rounded,
+            config.username,
+          ),
+          const SizedBox(height: 14),
+          Align(
+            alignment: Alignment.centerRight,
+            child: OutlinedButton.icon(
+              onPressed: _signingOut ? null : _signOutServer,
+              icon: _signingOut
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.logout_rounded),
+              label: const Text('Sign out'),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _serverInfoRow(ColorScheme colors, IconData icon, String value) {
+    return Row(
+      children: <Widget>[
+        Icon(icon, size: 16, color: colors.onSurfaceVariant),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            value,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(fontSize: 12, color: colors.onSurface),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Future<void> _signOutServer() async {
+    setState(() {
+      _signingOut = true;
+      _actionError = null;
+    });
+    try {
+      await _repository.clearServerConfig();
+      widget.serverClient?.clearConfig();
+      widget.onSaved?.call();
+    } on ConfigStorageException catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() => _actionError = error.message);
+    } finally {
+      if (mounted) {
+        setState(() => _signingOut = false);
+      }
+    }
   }
 
   Widget _buildTextField({
@@ -620,21 +818,6 @@ class _SetupScreenState extends State<SetupScreen> {
           return null;
         },
       ),
-      const SizedBox(height: 14),
-      _buildTextField(
-        controller: _tmdbController,
-        label: 'TMDB Read Token (optional)',
-        enabled: !busy,
-      ),
-      const SizedBox(height: 14),
-      _buildTextField(
-        controller: _openSubtitlesController,
-        label: 'OpenSubtitles API Key (optional)',
-        enabled: !busy,
-        helperText:
-            'Optional — free key from opensubtitles.com/consumers '
-            'for in-app subtitle downloads',
-      ),
     ];
   }
 
@@ -728,6 +911,10 @@ class _SetupScreenState extends State<SetupScreen> {
         return;
       }
       _prefs = updated;
+      await _syncLocalRegistry();
+      if (!mounted) {
+        return;
+      }
       widget.onSaved?.call();
     } catch (error) {
       if (!mounted) {
@@ -739,6 +926,38 @@ class _SetupScreenState extends State<SetupScreen> {
         setState(() => _savingLocal = false);
       }
     }
+  }
+
+  /// Mirrors the current [_localDirectories] into the registry as local sources,
+  /// preserving any entries already present for the same folder.
+  Future<void> _syncLocalRegistry() async {
+    final repository = widget.registryRepository;
+    if (repository == null) {
+      return;
+    }
+    var next = _registry;
+    var changed = false;
+    for (final path in _localDirectories) {
+      final alreadyPresent = next.localSources.any(
+        (source) => source.directoryPath == path,
+      );
+      if (alreadyPresent) {
+        continue;
+      }
+      next = next.withEntry(
+        LocalFolderSource(
+          id: 'local-${generateUuidV4()}',
+          label: _folderLabel(path),
+          directoryPath: path,
+        ),
+      );
+      changed = true;
+    }
+    if (!changed) {
+      return;
+    }
+    await repository.save(next);
+    _registry = next;
   }
 
   Future<void> _saveLocalFolders() async {
@@ -834,6 +1053,15 @@ class _SetupScreenState extends State<SetupScreen> {
       await repo.saveProfiles(nextStore);
 
       await _repository.save(config);
+      await _saveRegistryEntry(
+        RawS3Source(
+          id: 'raws3-${generateUuidV4()}',
+          label: config.bucket.trim().isEmpty
+              ? 'S3 Bucket'
+              : config.bucket.trim(),
+          s3Config: config,
+        ),
+      );
 
       final updated = prefs.copyWith(activeProfileId: profile.id);
       await prefsRepository.save(updated);
@@ -967,6 +1195,1362 @@ class _SetupScreenState extends State<SetupScreen> {
   }
 
   // ---------------------------------------------------------------------------
+  // Redesigned settings (multi-source)
+  // ---------------------------------------------------------------------------
+
+  Widget _buildSettings(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Scaffold(
+      body: SafeArea(
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 28),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 720),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  _buildSettingsHeader(colors),
+                  const SizedBox(height: 24),
+                  _buildAppearanceCard(colors),
+                  const SizedBox(height: 28),
+                  if (widget.onOpenStorage != null) ...<Widget>[
+                    _buildStorageCard(colors),
+                    const SizedBox(height: 28),
+                  ],
+                  if (_addMode != _AddSourceMode.none)
+                    _buildAddForm(colors)
+                  else ...<Widget>[
+                    _buildSourcesSection(colors),
+                    const SizedBox(height: 28),
+                    _buildIntegrationsCard(colors),
+                    if (_registry.serverSources.isNotEmpty ||
+                        _registry.rawS3Sources.isNotEmpty) ...<Widget>[
+                      const SizedBox(height: 28),
+                      _buildAccountSection(colors),
+                    ],
+                  ],
+                  if (_actionError != null) ...<Widget>[
+                    const SizedBox(height: 16),
+                    _errorBox(_actionError!),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSettingsHeader(ColorScheme colors) {
+    final textTheme = Theme.of(context).textTheme;
+    return Row(
+      children: <Widget>[
+        Icon(Icons.settings_rounded, size: 32, color: colors.primary),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Text(
+                'Settings',
+                style: textTheme.headlineSmall?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                'Manage sources, integrations, and accounts',
+                style: TextStyle(fontSize: 13, color: colors.onSurfaceVariant),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildAppearanceCard(ColorScheme colors) {
+    final selected = widget.accent ?? _prefs?.accent ?? MedeaAccent.crimson;
+    final onChanged = widget.onAccentChanged;
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: MedeaColors.surface,
+        borderRadius: BorderRadius.circular(MedeaTheme.radius),
+        border: Border.all(color: MedeaColors.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              const Icon(
+                Icons.palette_outlined,
+                size: 18,
+                color: MedeaColors.textSecondary,
+              ),
+              const SizedBox(width: 8),
+              Text(
+                'Appearance',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'Accent color',
+            style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 12,
+            runSpacing: 12,
+            children: <Widget>[
+              for (final accent in MedeaAccent.values)
+                _AccentSwatch(
+                  accent: accent,
+                  selected: accent == selected,
+                  onTap: onChanged == null
+                      ? null
+                      : () => onChanged(accent),
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildStorageCard(ColorScheme colors) {
+    return Container(
+      decoration: BoxDecoration(
+        color: MedeaColors.surface,
+        borderRadius: BorderRadius.circular(MedeaTheme.radius),
+        border: Border.all(color: MedeaColors.border),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: ListTile(
+        onTap: widget.onOpenStorage,
+        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+        leading: const Icon(
+          Icons.sd_storage_outlined,
+          color: MedeaColors.textSecondary,
+        ),
+        title: Text(
+          'Storage & Transfers',
+          style: Theme.of(context).textTheme.titleMedium,
+        ),
+        subtitle: Text(
+          'Per-endpoint quotas, usage, and cross-storage moves',
+          style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
+        ),
+        trailing: const Icon(
+          Icons.chevron_right_rounded,
+          color: MedeaColors.textSecondary,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSectionHeader(ColorScheme colors, String title) {
+    return Text(
+      title,
+      style: TextStyle(
+        fontSize: 13,
+        fontWeight: FontWeight.w700,
+        letterSpacing: 0.6,
+        color: colors.onSurfaceVariant,
+      ),
+    );
+  }
+
+  Widget _buildSourcesSection(ColorScheme colors) {
+    final entries = _registry.entries;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        _buildSectionHeader(colors, 'SOURCES'),
+        const SizedBox(height: 12),
+        if (entries.isEmpty)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 12),
+            child: Text(
+              'No sources connected yet. Add one to start building your '
+              'library.',
+              style: TextStyle(fontSize: 13, color: colors.onSurfaceVariant),
+            ),
+          )
+        else
+          for (final entry in entries) _buildSourceCard(colors, entry),
+        FilledButton.icon(
+          onPressed: _showAddSourceSheet,
+          icon: const Icon(Icons.add_rounded),
+          label: const Text('+ Add Source'),
+          style: FilledButton.styleFrom(
+            padding: const EdgeInsets.symmetric(vertical: 14),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSourceCard(ColorScheme colors, MediaSourceEntry entry) {
+    final badge = _sourceBadgeLabel(entry);
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: colors.onSurface.withValues(alpha: 0.06),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: colors.outlineVariant),
+      ),
+      child: Row(
+        children: <Widget>[
+          Icon(_sourceIcon(entry), size: 26, color: colors.primary),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Row(
+                  children: <Widget>[
+                    Flexible(
+                      child: Text(
+                        entry.label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    if (badge != null) ...<Widget>[
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          color: colors.primary.withValues(alpha: 0.15),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          badge,
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: 0.6,
+                            color: colors.primary,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  entry.subtitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: colors.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          PopupMenuButton<String>(
+            tooltip: 'Source actions',
+            onSelected: (value) {
+              if (value == 'edit') {
+                _beginEdit(entry);
+              } else if (value == 'remove') {
+                unawaited(_removeSource(entry));
+              }
+            },
+            itemBuilder: (context) => const <PopupMenuEntry<String>>[
+              PopupMenuItem<String>(value: 'edit', child: Text('Edit')),
+              PopupMenuItem<String>(value: 'remove', child: Text('Remove')),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  IconData _sourceIcon(MediaSourceEntry entry) => switch (entry.kind) {
+    SourceKind.medeaServer => Icons.dns_rounded,
+    SourceKind.rawS3 => Icons.cloud_rounded,
+    SourceKind.local => Icons.folder_rounded,
+  };
+
+  String? _sourceBadgeLabel(MediaSourceEntry entry) => switch (entry.kind) {
+    SourceKind.medeaServer => entry is MedeaServerSource
+        ? entry.role.toUpperCase()
+        : null,
+    SourceKind.rawS3 => 'S3',
+    SourceKind.local => 'LOCAL',
+  };
+
+  Future<void> _showAddSourceSheet() async {
+    final mode = await showModalBottomSheet<_AddSourceMode>(
+      context: context,
+      backgroundColor: Theme.of(context).colorScheme.surface,
+      builder: (sheetContext) {
+        return SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              const Padding(
+                padding: EdgeInsets.fromLTRB(20, 20, 20, 8),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    'Add Source',
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ),
+              ListTile(
+                leading: const Icon(Icons.dns_rounded),
+                title: const Text('Medea Server'),
+                subtitle: const Text('Sign in to a Medea Hub Server'),
+                onTap: () =>
+                    Navigator.of(sheetContext).pop(_AddSourceMode.server),
+              ),
+              ListTile(
+                leading: const Icon(Icons.cloud_rounded),
+                title: const Text('Raw S3 Bucket'),
+                subtitle: const Text('Connect your own Garage S3 bucket'),
+                onTap: () =>
+                    Navigator.of(sheetContext).pop(_AddSourceMode.rawS3),
+              ),
+              ListTile(
+                leading: const Icon(Icons.folder_rounded),
+                title: const Text('Local Folder'),
+                subtitle: const Text('Scan videos already on this device'),
+                onTap: () =>
+                    Navigator.of(sheetContext).pop(_AddSourceMode.local),
+              ),
+              const SizedBox(height: 8),
+            ],
+          ),
+        );
+      },
+    );
+    if (mode != null) {
+      _beginAdd(mode);
+    }
+  }
+
+  void _beginAdd(_AddSourceMode mode) {
+    setState(() {
+      _addMode = mode;
+      _editingId = null;
+      _actionError = null;
+      _localError = null;
+      _serverError = null;
+      _serverStatus = null;
+      _serverNeedsSetup = null;
+    });
+    if (mode == _AddSourceMode.server) {
+      _serverUrlController.clear();
+      _serverUsernameController.clear();
+      _serverPasswordController.clear();
+    } else if (mode == _AddSourceMode.rawS3) {
+      _endpointController.clear();
+      _bucketController.clear();
+      _regionController.text = S3Config.defaultRegion;
+      _accessKeyController.clear();
+      _secretController.clear();
+    } else if (mode == _AddSourceMode.local) {
+      _localDirectories = <String>[];
+    }
+  }
+
+  void _beginEdit(MediaSourceEntry entry) {
+    _editingId = entry.id;
+    _actionError = null;
+    _localError = null;
+    _serverError = null;
+    _serverStatus = null;
+    _serverNeedsSetup = null;
+    if (entry is MedeaServerSource) {
+      _serverUrlController.text = entry.serverUrl;
+      _serverUsernameController.text = entry.username;
+      _serverPasswordController.clear();
+      setState(() => _addMode = _AddSourceMode.server);
+    } else if (entry is RawS3Source) {
+      _endpointController.text = entry.s3Config.endpoint;
+      _bucketController.text = entry.s3Config.bucket;
+      _regionController.text = entry.s3Config.region;
+      _accessKeyController.text = entry.s3Config.accessKeyId;
+      _secretController.text = entry.s3Config.secretAccessKey;
+      setState(() => _addMode = _AddSourceMode.rawS3);
+    } else if (entry is LocalFolderSource) {
+      _localDirectories = <String>[entry.directoryPath];
+      setState(() => _addMode = _AddSourceMode.local);
+    }
+  }
+
+  Widget _buildAddForm(ColorScheme colors) {
+    return switch (_addMode) {
+      _AddSourceMode.server => _buildAddServerForm(colors),
+      _AddSourceMode.rawS3 => _buildAddS3Form(colors),
+      _AddSourceMode.local => _buildAddLocalForm(colors),
+      _AddSourceMode.none => const SizedBox.shrink(),
+    };
+  }
+
+  Widget _buildSettingsBackRow() {
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: TextButton.icon(
+        onPressed: () => setState(() {
+          _addMode = _AddSourceMode.none;
+          _editingId = null;
+          _actionError = null;
+          _serverError = null;
+          _localError = null;
+        }),
+        icon: const Icon(Icons.arrow_back_rounded),
+        label: const Text('Back'),
+      ),
+    );
+  }
+
+  Widget _buildAddServerForm(ColorScheme colors) {
+    final busy = _serverBusy;
+    final needsSetup = _serverNeedsSetup == true;
+    final editing = _editingId != null;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        _buildSettingsBackRow(),
+        const SizedBox(height: 8),
+        _buildSectionHeader(
+          colors,
+          editing ? 'EDIT MEDEA SERVER' : 'ADD MEDEA SERVER',
+        ),
+        const SizedBox(height: 16),
+        _buildTextField(
+          controller: _serverUrlController,
+          label: 'Server URL',
+          hint: 'https://media.example.com',
+          keyboardType: TextInputType.url,
+          enabled: !busy,
+        ),
+        const SizedBox(height: 14),
+        _buildTextField(
+          controller: _serverUsernameController,
+          label: 'Username',
+          hint: 'e.g. admin',
+          enabled: !busy,
+        ),
+        const SizedBox(height: 14),
+        _buildTextField(
+          controller: _serverPasswordController,
+          label: editing ? 'Password (leave blank to keep)' : 'Password',
+          obscure: true,
+          enabled: !busy,
+        ),
+        const SizedBox(height: 18),
+        Wrap(
+          spacing: 12,
+          runSpacing: 12,
+          alignment: WrapAlignment.end,
+          children: <Widget>[
+            OutlinedButton.icon(
+              onPressed: busy ? null : _checkServer,
+              icon: const Icon(Icons.network_check),
+              label: const Text('Check Server'),
+            ),
+            FilledButton.icon(
+              onPressed: busy ? null : _saveServerSource,
+              icon: busy
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : Icon(
+                      needsSetup
+                          ? Icons.person_add_alt_1_rounded
+                          : Icons.login_rounded,
+                    ),
+              label: Text(
+                editing
+                    ? 'Save'
+                    : (needsSetup
+                          ? 'Create Admin Account'
+                          : 'Sign In'),
+              ),
+            ),
+          ],
+        ),
+        if (_serverStatus != null) ...<Widget>[
+          const SizedBox(height: 16),
+          Text(
+            _serverStatus!,
+            style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
+          ),
+        ],
+        if (_serverError != null) ...<Widget>[
+          const SizedBox(height: 16),
+          _errorBox(_serverError!),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildAddS3Form(ColorScheme colors) {
+    final editing = _editingId != null;
+    return Form(
+      key: _formKey,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          _buildSettingsBackRow(),
+          const SizedBox(height: 8),
+          _buildSectionHeader(
+            colors,
+            editing ? 'EDIT RAW S3 BUCKET' : 'ADD RAW S3 BUCKET',
+          ),
+          const SizedBox(height: 16),
+          ..._s3FieldChildren(false),
+          const SizedBox(height: 18),
+          Wrap(
+            spacing: 12,
+            runSpacing: 12,
+            alignment: WrapAlignment.end,
+            children: <Widget>[
+              FilledButton.icon(
+                onPressed: _saveAddS3Form,
+                icon: const Icon(Icons.save_outlined),
+                label: Text(editing ? 'Save Bucket' : 'Add Bucket'),
+              ),
+            ],
+          ),
+          if (_actionError != null) ...<Widget>[
+            const SizedBox(height: 16),
+            _errorBox(_actionError!),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAddLocalForm(ColorScheme colors) {
+    final editing = _editingId != null;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        _buildSettingsBackRow(),
+        const SizedBox(height: 8),
+        _buildSectionHeader(
+          colors,
+          editing ? 'EDIT LOCAL FOLDER' : 'ADD LOCAL FOLDERS',
+        ),
+        const SizedBox(height: 16),
+        _buildFolderList(colors),
+        const SizedBox(height: 12),
+        Wrap(
+          spacing: 12,
+          runSpacing: 12,
+          alignment: WrapAlignment.end,
+          children: <Widget>[
+            OutlinedButton.icon(
+              onPressed: _pickingDirectory ? null : _pickLocalDirectory,
+              icon: const Icon(Icons.add_rounded),
+              label: const Text('Add Folder'),
+            ),
+            FilledButton.icon(
+              onPressed: _saveAddLocalForm,
+              icon: const Icon(Icons.save_outlined),
+              label: Text(editing ? 'Save Folder' : 'Add Folders'),
+            ),
+          ],
+        ),
+        if (_localError != null) ...<Widget>[
+          const SizedBox(height: 16),
+          _errorBox(_localError!),
+        ],
+      ],
+    );
+  }
+
+  Future<void> _saveServerSource() async {
+    final url = _serverUrlController.text.trim();
+    final username = _serverUsernameController.text.trim();
+    final password = _serverPasswordController.text;
+    if (url.isEmpty || username.isEmpty) {
+      setState(() => _serverError = 'Server URL and username are required.');
+      return;
+    }
+    final editingId = _editingId;
+    final existing = editingId == null ? null : _registry.byId(editingId);
+    if (password.isEmpty && existing is MedeaServerSource) {
+      // Keep the existing token; only the label changes.
+      await _persistRegistryEntry(existing.copyWith(label: username));
+      return;
+    }
+    if (password.isEmpty) {
+      setState(() => _serverError = 'Password is required.');
+      return;
+    }
+    setState(() {
+      _serverBusy = true;
+      _serverError = null;
+      _serverStatus = null;
+    });
+    final client = MedeaServerClient();
+    try {
+      final health = await client.checkHealth(url);
+      final config = health.needsSetup
+          ? await client.setupAdmin(url, username, password)
+          : await client.login(url, username, password);
+      final entry = MedeaServerSource(
+        id: editingId ?? 'server-${generateUuidV4()}',
+        label: username.isEmpty ? config.serverUrl : username,
+        serverUrl: config.serverUrl,
+        username: config.username,
+        role: config.role,
+        token: config.token,
+        userId: config.userId,
+      );
+      await _persistRegistryEntry(entry);
+    } catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() => _serverError = _describeServerError(error));
+    } finally {
+      client.dispose();
+      if (mounted) {
+        setState(() => _serverBusy = false);
+      }
+    }
+  }
+
+  Future<void> _saveAddS3Form() async {
+    if (!_validateForm()) {
+      return;
+    }
+    final s3 = _configFromForm();
+    final editingId = _editingId;
+    final existing = editingId == null ? null : _registry.byId(editingId);
+    final entry = RawS3Source(
+      id: editingId ?? 'raws3-${generateUuidV4()}',
+      label: s3.bucket.trim().isEmpty ? 'S3 Bucket' : s3.bucket.trim(),
+      s3Config: s3,
+      activeProfileId: existing is RawS3Source ? existing.activeProfileId : null,
+    );
+    await _persistRegistryEntry(entry);
+  }
+
+  Future<void> _saveAddLocalForm() async {
+    if (_localDirectories.isEmpty) {
+      setState(() => _localError = 'Add at least one folder.');
+      return;
+    }
+    final repository = widget.registryRepository;
+    if (repository == null) {
+      return;
+    }
+    final editingId = _editingId;
+    var next = _registry;
+    if (editingId != null) {
+      final existing = _registry.byId(editingId);
+      if (existing is LocalFolderSource) {
+        final path = _localDirectories.first;
+        next = next.withEntry(
+          existing.copyWith(directoryPath: path, label: _folderLabel(path)),
+        );
+      }
+    } else {
+      for (final path in _localDirectories) {
+        next = next.withEntry(
+          LocalFolderSource(
+            id: 'local-${generateUuidV4()}',
+            label: _folderLabel(path),
+            directoryPath: path,
+          ),
+        );
+      }
+    }
+    await repository.save(next);
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _registry = next;
+      _addMode = _AddSourceMode.none;
+      _editingId = null;
+    });
+    widget.onSaved?.call();
+    widget.onRegistryChanged?.call();
+  }
+
+  Future<void> _persistRegistryEntry(MediaSourceEntry entry) async {
+    final repository = widget.registryRepository;
+    if (repository == null) {
+      return;
+    }
+    final next = _registry.withEntry(entry);
+    await repository.save(next);
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _registry = next;
+      _addMode = _AddSourceMode.none;
+      _editingId = null;
+    });
+    widget.onSaved?.call();
+    widget.onRegistryChanged?.call();
+  }
+
+  Future<void> _removeSource(MediaSourceEntry entry) async {
+    final repository = widget.registryRepository;
+    if (repository == null) {
+      return;
+    }
+    final next = _registry.without(entry.id);
+    await repository.save(next);
+    if (!mounted) {
+      return;
+    }
+    setState(() => _registry = next);
+    widget.onSaved?.call();
+    widget.onRegistryChanged?.call();
+  }
+
+  Widget _buildIntegrationsCard(ColorScheme colors) {
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: colors.onSurface.withValues(alpha: 0.06),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: colors.outlineVariant),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          _buildSectionHeader(colors, 'INTEGRATIONS'),
+          const SizedBox(height: 6),
+          Text(
+            'Shared across every source. Medea servers can proxy metadata; '
+            'raw S3 and local folders use these tokens directly.',
+            style: TextStyle(
+              fontSize: 12,
+              height: 1.35,
+              color: colors.onSurfaceVariant,
+            ),
+          ),
+          const SizedBox(height: 16),
+          _buildTextField(
+            controller: _tmdbController,
+            label: 'TMDB Read Token',
+            obscure: _obscureTmdb,
+            suffixIcon: IconButton(
+              tooltip: _obscureTmdb ? 'Show TMDB token' : 'Hide TMDB token',
+              onPressed: () => setState(() => _obscureTmdb = !_obscureTmdb),
+              icon: Icon(
+                _obscureTmdb ? Icons.visibility : Icons.visibility_off,
+              ),
+            ),
+          ),
+          const SizedBox(height: 14),
+          _buildTextField(
+            controller: _openSubtitlesController,
+            label: 'OpenSubtitles API Key',
+            obscure: _obscureOpenSubtitles,
+            suffixIcon: IconButton(
+              tooltip: _obscureOpenSubtitles
+                  ? 'Show OpenSubtitles key'
+                  : 'Hide OpenSubtitles key',
+              onPressed: () => setState(
+                () => _obscureOpenSubtitles = !_obscureOpenSubtitles,
+              ),
+              icon: Icon(
+                _obscureOpenSubtitles
+                    ? Icons.visibility
+                    : Icons.visibility_off,
+              ),
+            ),
+            helperText:
+                'Free key from opensubtitles.com/consumers for in-app '
+                'subtitle downloads',
+          ),
+          const SizedBox(height: 16),
+          Align(
+            alignment: Alignment.centerRight,
+            child: FilledButton.icon(
+              onPressed: _savingIntegrations ? null : _saveIntegrations,
+              icon: _savingIntegrations
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.save_outlined),
+              label: const Text('Save Integrations'),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _saveIntegrations() async {
+    final repository = widget.integrationsRepository;
+    if (repository == null) {
+      return;
+    }
+    setState(() {
+      _savingIntegrations = true;
+      _actionError = null;
+    });
+    try {
+      final config = IntegrationsConfig(
+        tmdbReadToken: _tmdbController.text,
+        openSubtitlesApiKey: _openSubtitlesController.text,
+      );
+      await repository.save(config);
+      if (!mounted) {
+        return;
+      }
+      setState(() => _integrations = config);
+      _showSnack('Integrations saved.');
+      widget.onSaved?.call();
+    } catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() => _actionError = 'Could not save integrations: $error');
+    } finally {
+      if (mounted) {
+        setState(() => _savingIntegrations = false);
+      }
+    }
+  }
+
+  Widget _buildAccountSection(ColorScheme colors) {
+    final servers = _registry.serverSources;
+    final buckets = _registry.rawS3Sources;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        _buildSectionHeader(colors, 'PROFILES / ACCOUNT'),
+        const SizedBox(height: 12),
+        for (final bucket in buckets) _buildBucketProfileRow(colors, bucket),
+        for (final server in servers) _buildServerAccountRow(colors, server),
+      ],
+    );
+  }
+
+  Widget _buildBucketProfileRow(ColorScheme colors, RawS3Source bucket) {
+    final profiles = _bucketProfiles[bucket.id] ?? const <UserProfile>[];
+    final activeId = bucket.activeProfileId;
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: colors.onSurface.withValues(alpha: 0.06),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: colors.outlineVariant),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(
+                Icons.switch_account_rounded,
+                size: 22,
+                color: colors.primary,
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      bucket.label,
+                      style: const TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      activeId == null
+                          ? (profiles.isEmpty
+                              ? 'No profiles yet'
+                              : 'No profile selected')
+                          : 'Active: ${_profileName(bucket, activeId)}',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: colors.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          if (profiles.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 8),
+            for (final profile in profiles)
+              Row(
+                children: <Widget>[
+                  Icon(
+                    profile.id == activeId
+                        ? Icons.radio_button_checked
+                        : Icons.radio_button_unchecked,
+                    size: 18,
+                    color: colors.primary,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      profile.name,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  if (profile.hasPin)
+                    const Icon(Icons.lock_outline, size: 15),
+                  TextButton(
+                    onPressed: profile.id == activeId
+                        ? null
+                        : () => _switchProfile(bucket, profile),
+                    child: const Text('Switch'),
+                  ),
+                  IconButton(
+                    tooltip: 'Delete profile',
+                    onPressed: () => _deleteProfile(bucket, profile),
+                    icon: const Icon(Icons.delete_outline, size: 18),
+                  ),
+                ],
+              ),
+          ],
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton.icon(
+              onPressed: () => _createProfile(bucket),
+              icon: const Icon(Icons.add_rounded, size: 18),
+              label: const Text('New Profile'),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildServerAccountRow(ColorScheme colors, MedeaServerSource server) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: colors.primary.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: colors.primary.withValues(alpha: 0.35)),
+      ),
+      child: Row(
+        children: <Widget>[
+          Icon(Icons.dns_rounded, size: 22, color: colors.primary),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  server.username.isEmpty ? server.label : server.username,
+                  style: const TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  server.subtitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: colors.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          TextButton.icon(
+            onPressed: () => _switchServerAccount(server),
+            icon: const Icon(Icons.swap_horiz_rounded, size: 18),
+            label: const Text('Switch'),
+          ),
+          OutlinedButton.icon(
+            onPressed: () => _removeSource(server),
+            icon: const Icon(Icons.logout_rounded),
+            label: const Text('Sign out'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _loadBucketProfiles() async {
+    for (final bucket in _registry.rawS3Sources) {
+      final s3 = S3Client(config: bucket.s3Config);
+      try {
+        final store = await CatalogRepository(s3: s3).loadProfiles();
+        if (!mounted) {
+          return;
+        }
+        setState(() => _bucketProfiles[bucket.id] = store.profiles);
+      } catch (error) {
+        debugPrint('SetupScreen: load profiles for ${bucket.id} failed: $error');
+      } finally {
+        s3.dispose();
+      }
+    }
+  }
+
+  String _profileName(RawS3Source bucket, String id) {
+    for (final profile in _bucketProfiles[bucket.id] ?? const <UserProfile>[]) {
+      if (profile.id == id) {
+        return profile.name;
+      }
+    }
+    return id;
+  }
+
+  Future<void> _createProfile(RawS3Source bucket) async {
+    final nameController = TextEditingController();
+    final pinController = TextEditingController();
+    String? error;
+    UserProfile? created;
+    try {
+      created = await showDialog<UserProfile>(
+        context: context,
+        builder: (dialogContext) => StatefulBuilder(
+          builder: (context, setDialogState) => AlertDialog(
+            title: const Text('New Profile'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                TextField(
+                  controller: nameController,
+                  autofocus: true,
+                  textCapitalization: TextCapitalization.words,
+                  decoration: const InputDecoration(labelText: 'Profile name'),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: pinController,
+                  obscureText: true,
+                  keyboardType: TextInputType.number,
+                  maxLength: 4,
+                  decoration: const InputDecoration(
+                    labelText: '4-digit PIN (optional)',
+                  ),
+                ),
+                if (error != null)
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      error!,
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+            actions: <Widget>[
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () {
+                  final name = nameController.text.trim();
+                  final pin = pinController.text.trim();
+                  if (name.isEmpty) {
+                    setDialogState(() => error = 'Profile name is required.');
+                    return;
+                  }
+                  if (pin.isNotEmpty && !RegExp(r'^\d{4}$').hasMatch(pin)) {
+                    setDialogState(
+                      () => error = 'PIN must be exactly 4 digits.',
+                    );
+                    return;
+                  }
+                  Navigator.of(dialogContext).pop(
+                    UserProfile(
+                      id: generateUuidV4(),
+                      name: name,
+                      pinHash: pin.isEmpty ? null : hashPin(pin),
+                      createdAt: DateTime.now().toUtc().toIso8601String(),
+                    ),
+                  );
+                },
+                child: const Text('Create'),
+              ),
+            ],
+          ),
+        ),
+      );
+    } finally {
+      nameController.dispose();
+      pinController.dispose();
+    }
+    if (created == null || !mounted) {
+      return;
+    }
+    final profile = created;
+    final s3 = S3Client(config: bucket.s3Config);
+    try {
+      final repository = CatalogRepository(s3: s3);
+      final store = await repository.loadProfiles();
+      if (store.profiles.any(
+        (existing) =>
+            existing.name.toLowerCase() == profile.name.toLowerCase(),
+      )) {
+        if (mounted) {
+          _showSnack('A profile named "${profile.name}" already exists.');
+        }
+        return;
+      }
+      final next = store.withProfile(profile).copyWith(
+        updatedAt: DateTime.now().toUtc().toIso8601String(),
+      );
+      await repository.saveProfiles(next);
+      if (!mounted) {
+        return;
+      }
+      await _persistRegistryEntry(
+        bucket.copyWith(activeProfileId: profile.id),
+      );
+      await _loadBucketProfiles();
+      if (mounted) {
+        _showSnack('Profile "${profile.name}" created.');
+      }
+    } catch (error) {
+      if (mounted) {
+        _showSnack('Could not create profile: $error');
+      }
+    } finally {
+      s3.dispose();
+    }
+  }
+
+  Future<void> _switchProfile(RawS3Source bucket, UserProfile profile) async {
+    if (profile.hasPin) {
+      final pin = await _promptProfilePin(profile);
+      if (pin == null || !mounted) {
+        return;
+      }
+      if (!verifyPin(profile, pin)) {
+        _showSnack('Incorrect PIN.');
+        return;
+      }
+    }
+    await _persistRegistryEntry(bucket.copyWith(activeProfileId: profile.id));
+    if (mounted) {
+      _showSnack('Switched to ${profile.name}.');
+    }
+  }
+
+  Future<void> _deleteProfile(RawS3Source bucket, UserProfile profile) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('Delete ${profile.name}?'),
+        content: const Text(
+          'This removes the profile from the shared bucket. Per-device watch '
+          'progress files stay in place.',
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) {
+      return;
+    }
+    final s3 = S3Client(config: bucket.s3Config);
+    try {
+      final repository = CatalogRepository(s3: s3);
+      final store = await repository.loadProfiles();
+      final remaining = store.profiles
+          .where((existing) => existing.id != profile.id)
+          .toList(growable: false);
+      await repository.saveProfiles(
+        ProfileStore(version: store.version, profiles: remaining).copyWith(
+          updatedAt: DateTime.now().toUtc().toIso8601String(),
+        ),
+      );
+      if (!mounted) {
+        return;
+      }
+      if (bucket.activeProfileId == profile.id) {
+        await _persistRegistryEntry(
+          bucket.copyWith(
+            activeProfileId: remaining.isEmpty ? null : remaining.first.id,
+          ),
+        );
+      }
+      await _loadBucketProfiles();
+      if (mounted) {
+        _showSnack('Deleted ${profile.name}.');
+      }
+    } catch (error) {
+      if (mounted) {
+        _showSnack('Could not delete profile: $error');
+      }
+    } finally {
+      s3.dispose();
+    }
+  }
+
+  Future<String?> _promptProfilePin(UserProfile profile) async {
+    final controller = TextEditingController();
+    try {
+      return await showDialog<String>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: Text('Enter PIN for ${profile.name}'),
+          content: TextField(
+            controller: controller,
+            autofocus: true,
+            obscureText: true,
+            keyboardType: TextInputType.number,
+            maxLength: 4,
+            decoration: const InputDecoration(labelText: '4-digit PIN'),
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () =>
+                  Navigator.of(dialogContext).pop(controller.text.trim()),
+              child: const Text('Unlock'),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      controller.dispose();
+    }
+  }
+
+  Future<void> _switchServerAccount(MedeaServerSource server) async {
+    final servers = _registry.serverSources;
+    if (servers.length <= 1) {
+      _showSnack('This is the active server account.');
+      return;
+    }
+    final selected = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => SimpleDialog(
+        title: const Text('Switch Server Account'),
+        children: <Widget>[
+          for (final candidate in servers)
+            SimpleDialogOption(
+              onPressed: () => Navigator.of(dialogContext).pop(candidate.id),
+              child: Row(
+                children: <Widget>[
+                  Icon(
+                    candidate.id == server.id
+                        ? Icons.radio_button_checked
+                        : Icons.radio_button_unchecked,
+                    size: 18,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      candidate.username.isEmpty
+                          ? candidate.label
+                          : candidate.username,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+    if (selected == null || selected == server.id || !mounted) {
+      return;
+    }
+    final chosen = _registry.byId(selected);
+    final repository = widget.registryRepository;
+    if (chosen == null || repository == null) {
+      return;
+    }
+    // Move the chosen account to the front so it becomes the primary server.
+    final reordered = <MediaSourceEntry>[
+      chosen,
+      for (final entry in _registry.entries)
+        if (entry.id != chosen.id) entry,
+    ];
+    final next = SourceRegistry(
+      version: _registry.version,
+      entries: reordered,
+    );
+    await repository.save(next);
+    if (!mounted) {
+      return;
+    }
+    setState(() => _registry = next);
+    widget.onSaved?.call();
+    widget.onRegistryChanged?.call();
+    _showSnack('Switched server account.');
+  }
+
+  String _folderLabel(String path) {
+    final normalized = path.replaceAll('\\', '/');
+    final segments = normalized
+        .split('/')
+        .where((segment) => segment.isNotEmpty)
+        .toList();
+    if (segments.isEmpty) {
+      return path;
+    }
+    return segments.last;
+  }
+
+  /// Adds an entry to the registry without navigating away (used by onboarding).
+  Future<void> _saveRegistryEntry(MediaSourceEntry entry) async {
+    final repository = widget.registryRepository;
+    if (repository == null) {
+      return;
+    }
+    final next = _registry.withEntry(entry);
+    await repository.save(next);
+    _registry = next;
+  }
+
+  // ---------------------------------------------------------------------------
   // Onboarding
   // ---------------------------------------------------------------------------
 
@@ -981,6 +2565,7 @@ class _SetupScreenState extends State<SetupScreen> {
               constraints: const BoxConstraints(maxWidth: 560),
               child: switch (_mode) {
                 _OnboardingMode.choice => _buildOnboardingChoice(colors),
+                _OnboardingMode.server => _buildOnboardingServer(colors),
                 _OnboardingMode.offline => _buildOnboardingOffline(colors),
                 _OnboardingMode.remote => _buildOnboardingRemote(colors),
               },
@@ -1016,6 +2601,16 @@ class _SetupScreenState extends State<SetupScreen> {
         const SizedBox(height: 20),
         _buildChoiceCard(
           colors: colors,
+          icon: Icons.dns_rounded,
+          title: 'Connect Medea Server (Recommended)',
+          subtitle:
+              'Sign in with a username and password. Syncs your library and '
+              'progress across devices.',
+          onTap: () => setState(() => _mode = _OnboardingMode.server),
+        ),
+        const SizedBox(height: 12),
+        _buildChoiceCard(
+          colors: colors,
           icon: Icons.folder_open_rounded,
           title: 'Start Offline (Local Folders)',
           subtitle: 'Scan videos already on this device. No account needed.',
@@ -1025,7 +2620,7 @@ class _SetupScreenState extends State<SetupScreen> {
         _buildChoiceCard(
           colors: colors,
           icon: Icons.cloud_rounded,
-          title: 'Connect Remote S3',
+          title: 'Connect Raw S3 (Advanced)',
           subtitle: 'Sync a library from your own Garage S3 bucket.',
           onTap: () => setState(() => _mode = _OnboardingMode.remote),
         ),
@@ -1094,6 +2689,201 @@ class _SetupScreenState extends State<SetupScreen> {
         label: const Text('Back'),
       ),
     );
+  }
+
+  Widget _buildOnboardingServer(ColorScheme colors) {
+    final busy = _serverBusy;
+    final needsSetup = _serverNeedsSetup == true;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        _buildBackRow(),
+        const SizedBox(height: 8),
+        _buildHeader(colors),
+        const SizedBox(height: 20),
+        Text(
+          'Sign in to your personal Medea Hub Server. Movies and episodes '
+          'stream directly from your S3 storage — the server only handles '
+          'accounts, metadata and progress.',
+          style: TextStyle(
+            fontSize: 13,
+            height: 1.4,
+            color: colors.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 20),
+        _buildTextField(
+          controller: _serverUrlController,
+          label: 'Server URL',
+          hint: 'https://media.example.com',
+          keyboardType: TextInputType.url,
+          enabled: !busy,
+        ),
+        const SizedBox(height: 14),
+        _buildTextField(
+          controller: _serverUsernameController,
+          label: 'Username',
+          hint: 'e.g. admin',
+          enabled: !busy,
+        ),
+        const SizedBox(height: 14),
+        _buildTextField(
+          controller: _serverPasswordController,
+          label: 'Password',
+          obscure: true,
+          enabled: !busy,
+        ),
+        const SizedBox(height: 18),
+        Wrap(
+          spacing: 12,
+          runSpacing: 12,
+          alignment: WrapAlignment.end,
+          children: <Widget>[
+            OutlinedButton.icon(
+              onPressed: busy ? null : _checkServer,
+              icon: _serverBusy && !needsSetup
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.network_check),
+              label: const Text('Check Server'),
+            ),
+            FilledButton.icon(
+              onPressed: busy ? null : _connectServer,
+              icon: _serverBusy
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : Icon(
+                      needsSetup
+                          ? Icons.person_add_alt_1_rounded
+                          : Icons.login_rounded,
+                    ),
+              label: Text(needsSetup ? 'Create Admin Account' : 'Sign In'),
+            ),
+          ],
+        ),
+        if (_serverStatus != null) ...[
+          const SizedBox(height: 16),
+          Row(
+            children: <Widget>[
+              Icon(Icons.check_circle, size: 18, color: colors.primary),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  _serverStatus!,
+                  style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
+                ),
+              ),
+            ],
+          ),
+        ],
+        if (_serverError != null) ...[
+          const SizedBox(height: 16),
+          _errorBox(_serverError!),
+        ],
+      ],
+    );
+  }
+
+  Future<void> _checkServer() async {
+    final url = _serverUrlController.text.trim();
+    if (url.isEmpty) {
+      setState(() => _serverError = 'Enter the server URL first.');
+      return;
+    }
+    setState(() {
+      _serverBusy = true;
+      _serverError = null;
+      _serverStatus = null;
+      _serverNeedsSetup = null;
+    });
+    final client = MedeaServerClient();
+    try {
+      final health = await client.checkHealth(url);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _serverNeedsSetup = health.needsSetup;
+        _serverStatus = health.needsSetup
+            ? 'Server reachable — no accounts yet. Create the first admin.'
+            : 'Server reachable. Sign in to continue.';
+      });
+    } catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() => _serverError = _describeServerError(error));
+    } finally {
+      client.dispose();
+      if (mounted) {
+        setState(() => _serverBusy = false);
+      }
+    }
+  }
+
+  Future<void> _connectServer() async {
+    final url = _serverUrlController.text.trim();
+    final username = _serverUsernameController.text.trim();
+    final password = _serverPasswordController.text;
+    if (url.isEmpty || username.isEmpty || password.isEmpty) {
+      setState(() => _serverError = 'Server URL, username and password are '
+          'all required.');
+      return;
+    }
+    setState(() {
+      _serverBusy = true;
+      _serverError = null;
+      _serverStatus = null;
+    });
+    final client = MedeaServerClient();
+    try {
+      final health = await client.checkHealth(url);
+      final config = health.needsSetup
+          ? await client.setupAdmin(url, username, password)
+          : await client.login(url, username, password);
+      await _repository.saveServerConfig(config);
+      await _saveRegistryEntry(
+        MedeaServerSource(
+          id: 'server-${generateUuidV4()}',
+          label: config.username.isEmpty ? config.serverUrl : config.username,
+          serverUrl: config.serverUrl,
+          username: config.username,
+          role: config.role,
+          token: config.token,
+          userId: config.userId,
+        ),
+      );
+      if (!mounted) {
+        return;
+      }
+      widget.onSaved?.call();
+    } catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() => _serverError = _describeServerError(error));
+    } finally {
+      client.dispose();
+      if (mounted) {
+        setState(() => _serverBusy = false);
+      }
+    }
+  }
+
+  String _describeServerError(Object error) {
+    if (error is MedeaServerException) {
+      return error.message;
+    }
+    if (error is ConfigStorageException) {
+      return error.message;
+    }
+    return error.toString();
   }
 
   Widget _buildOnboardingOffline(ColorScheme colors) {
@@ -1245,7 +3035,10 @@ class _SetupScreenState extends State<SetupScreen> {
 enum _StepStatus { pending, running, success, failure }
 
 /// Which onboarding screen is currently visible.
-enum _OnboardingMode { choice, offline, remote }
+enum _OnboardingMode { choice, server, offline, remote }
+
+/// Which add-source form the settings screen is currently editing.
+enum _AddSourceMode { none, server, rawS3, local }
 
 class _TestStep {
   _TestStep(this.label);
@@ -1253,4 +3046,66 @@ class _TestStep {
   final String label;
   _StepStatus status = _StepStatus.pending;
   String? detail;
+}
+
+/// A selectable accent swatch shown in the Appearance settings card.
+class _AccentSwatch extends StatelessWidget {
+  const _AccentSwatch({
+    required this.accent,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final MedeaAccent accent;
+  final bool selected;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final onAccent = MedeaTheme.onAccentOf(accent);
+    return InkWell(
+      borderRadius: BorderRadius.circular(MedeaTheme.radiusSmall),
+      onTap: onTap,
+      child: Container(
+        width: 150,
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: MedeaColors.surfaceHigh,
+          borderRadius: BorderRadius.circular(MedeaTheme.radiusSmall),
+          border: Border.all(
+            color: selected ? accent.color : MedeaColors.border,
+            width: selected ? 1.5 : 1,
+          ),
+        ),
+        child: Row(
+          children: <Widget>[
+            Container(
+              width: 28,
+              height: 28,
+              decoration: BoxDecoration(
+                color: accent.color,
+                shape: BoxShape.circle,
+              ),
+              child: selected
+                  ? Icon(Icons.check_rounded, size: 16, color: onAccent)
+                  : null,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                accent.label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: MedeaColors.textPrimary,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }

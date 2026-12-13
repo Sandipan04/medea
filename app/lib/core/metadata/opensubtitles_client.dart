@@ -63,7 +63,7 @@ class OpenSubtitlesClient {
   static const String apiBase = 'https://api.opensubtitles.com/api/v1';
 
   /// User agent advertised to the API, as required by OpenSubtitles.
-  static const String userAgent = 'Medea v1.1.0';
+  static const String userAgent = 'Medea v2.0.0';
 
   final String _apiKey;
   final http.Client _http;

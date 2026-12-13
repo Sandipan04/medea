@@ -4,6 +4,20 @@ import 'dart:typed_data';
 ///
 /// These are pure functions so they can be unit tested without any I/O and so
 /// the key layout stays in one place.
+///
+/// v2.0.0 groups every item under a single folder so artwork, subtitles and
+/// external audio travel with the media:
+///
+/// * Movies: `movies/<slug>/<file>.mkv`, `movies/<slug>/poster.jpg`,
+///   `movies/<slug>/backdrop.jpg`, `movies/<slug>/subtitles/<lang>.srt`,
+///   `movies/<slug>/audio/<track>.mka`.
+/// * Series/Anime: `<series|anime>/<slug>/poster.jpg|backdrop.jpg` with
+///   `season-<NN>/` subfolders holding episode files plus a nested `subtitles/`
+///   and `audio/` folder.
+///
+/// Older flat `media/...` keys keep working because the scanner and player read
+/// the key stored on each catalog item; only newly uploaded items use the
+/// layout above.
 
 /// Lowercases [input] and joins word runs with single dashes.
 String slugify(String input) {
@@ -45,60 +59,127 @@ String fileExtension(String fileName) {
 
 String _pad2(int value) => value.toString().padLeft(2, '0');
 
-/// Season folder, e.g. `s01`.
+/// Legacy season folder token, e.g. `s01`.
+///
+/// Kept for episode-id composition; new object keys use [seasonDir].
 String seasonFolder(int season) => 's${_pad2(season)}';
+
+/// Standard per-season folder, e.g. `season-01`.
+String seasonDir(int season) => 'season-${_pad2(season)}';
 
 /// Episode file prefix, e.g. `e02`.
 String episodePrefix(int episode) => 'e${_pad2(episode)}';
 
-/// Video key for a movie: `media/movies/<id>/<file>`.
-String movieVideoKey(String id, String fileName) {
-  return 'media/movies/$id/${sanitizeFileName(fileName)}';
+/// The per-item folder root, e.g. `movies/<slug>` or `anime/<slug>`.
+String itemFolder(String libraryId, String slug) => '$libraryId/$slug';
+
+// ---------------------------------------------------------------------------
+// Movies
+// ---------------------------------------------------------------------------
+
+/// Video key for a movie: `movies/<slug>/<file>`.
+String movieVideoKey(String slug, String fileName) {
+  return '${itemFolder('movies', slug)}/${sanitizeFileName(fileName)}';
 }
+
+/// Poster key for a movie folder: `movies/<slug>/poster.<ext>`.
+String moviePosterKey(String slug, String ext) =>
+    '${itemFolder('movies', slug)}/poster.${_normExt(ext)}';
+
+/// Backdrop key for a movie folder: `movies/<slug>/backdrop.<ext>`.
+String movieBackdropKey(String slug, String ext) =>
+    '${itemFolder('movies', slug)}/backdrop.${_normExt(ext)}';
+
+/// Subtitle key for a movie: `movies/<slug>/subtitles/<lang>.<ext>`.
+String movieSubtitleKey(String slug, String lang, String fileName) {
+  return '${itemFolder('movies', slug)}/subtitles/'
+      '${_sidecarName(lang, fileName)}';
+}
+
+/// External-audio key for a movie: `movies/<slug>/audio/<track>.<ext>`.
+String movieAudioKey(String slug, String track, String fileName) {
+  return '${itemFolder('movies', slug)}/audio/'
+      '${_sidecarName(track, fileName, defaultExt: 'mka')}';
+}
+
+// ---------------------------------------------------------------------------
+// Series / Anime
+// ---------------------------------------------------------------------------
 
 /// Video key for an episode:
-/// `media/series/<seriesId>/s<XX>/e<YY>_<file>`.
+/// `<libraryId>/<slug>/season-<NN>/<file>`.
 String episodeVideoKey(
-  String seriesId,
+  String libraryId,
+  String slug,
   int season,
-  int episode,
   String fileName,
 ) {
-  final prefix = episodePrefix(episode);
-  return 'media/series/$seriesId/${seasonFolder(season)}/'
-      '${prefix}_${sanitizeFileName(fileName)}';
+  return '${itemFolder(libraryId, slug)}/${seasonDir(season)}/'
+      '${sanitizeFileName(fileName)}';
 }
 
-/// Subtitle key for a movie: `media/movies/<id>/subs/<lang>_<file>`.
-String movieSubtitleKey(String id, String lang, String fileName) {
-  return 'media/movies/$id/subs/${_subtitleName(lang, fileName)}';
-}
+/// Poster key for a series/anime folder: `<libraryId>/<slug>/poster.<ext>`.
+String seriesPosterKey(String libraryId, String slug, String ext) =>
+    '${itemFolder(libraryId, slug)}/poster.${_normExt(ext)}';
+
+/// Backdrop key for a series/anime folder: `<libraryId>/<slug>/backdrop.<ext>`.
+String seriesBackdropKey(String libraryId, String slug, String ext) =>
+    '${itemFolder(libraryId, slug)}/backdrop.${_normExt(ext)}';
 
 /// Subtitle key for an episode:
-/// `media/series/<seriesId>/s<XX>/subs/<lang>_<file>`.
+/// `<libraryId>/<slug>/season-<NN>/subtitles/e<EE>_<lang>.<ext>`.
 String episodeSubtitleKey(
-  String seriesId,
+  String libraryId,
+  String slug,
   int season,
+  int episode,
   String lang,
   String fileName,
 ) {
-  return 'media/series/$seriesId/${seasonFolder(season)}/subs/'
-      '${_subtitleName(lang, fileName)}';
+  return '${itemFolder(libraryId, slug)}/${seasonDir(season)}/subtitles/'
+      '${_episodeSidecarName(episode, lang, fileName)}';
 }
 
-String _subtitleName(String lang, String fileName) {
-  final safeLang = lang.trim().replaceAll(RegExp(r'[^A-Za-z0-9-]'), '');
+/// External-audio key for an episode:
+/// `<libraryId>/<slug>/season-<NN>/audio/e<EE>_<track>.<ext>`.
+String episodeAudioKey(
+  String libraryId,
+  String slug,
+  int season,
+  int episode,
+  String track,
+  String fileName,
+) {
+  return '${itemFolder(libraryId, slug)}/${seasonDir(season)}/audio/'
+      '${_episodeSidecarName(episode, track, fileName, defaultExt: 'mka')}';
+}
+
+String _sidecarName(String lang, String fileName, {String defaultExt = 'srt'}) {
+  final safeLang = _safeToken(lang);
   final prefix = safeLang.isEmpty ? 'und' : safeLang.toLowerCase();
-  return '${prefix}_${sanitizeFileName(fileName)}';
+  final ext = fileExtension(fileName).isEmpty
+      ? defaultExt
+      : fileExtension(fileName);
+  return '$prefix.$ext';
 }
 
-/// Poster key: `assets/posters/<id>.<ext>`.
-String posterKey(String id, String ext) =>
-    'assets/posters/$id.${_normExt(ext)}';
+String _episodeSidecarName(
+  int episode,
+  String lang,
+  String fileName, {
+  String defaultExt = 'srt',
+}) {
+  final safeLang = _safeToken(lang);
+  final prefix = safeLang.isEmpty ? 'und' : safeLang.toLowerCase();
+  final ext = fileExtension(fileName).isEmpty
+      ? defaultExt
+      : fileExtension(fileName);
+  return '${episodePrefix(episode)}_$prefix.$ext';
+}
 
-/// Backdrop key: `assets/backdrops/<id>.<ext>`.
-String backdropKey(String id, String ext) =>
-    'assets/backdrops/$id.${_normExt(ext)}';
+String _safeToken(String value) {
+  return value.trim().replaceAll(RegExp(r'[^A-Za-z0-9-]'), '');
+}
 
 String _normExt(String ext) {
   final value = ext.toLowerCase().replaceAll('.', '');

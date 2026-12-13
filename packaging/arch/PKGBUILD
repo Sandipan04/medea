@@ -12,14 +12,14 @@
 #   cd ~/My_Codes/medea/packaging/arch; and makepkg -f
 #
 # The resulting package is written to the current directory as
-# medea-1.1.0-1-x86_64.pkg.tar.zst.
+# medea-2.0.0-1-x86_64.pkg.tar.zst.
 
 pkgname=medea
-pkgver=1.1.0
+pkgver=2.0.0
 pkgrel=1
 pkgdesc="Personal S3-backed media player for movies, series and anime"
 arch=('x86_64')
-url="https://github.com/YOUR_GITHUB_USER/medea"
+url="https://github.com/Sandipan04/medea"
 license=('AGPL-3.0-only')
 depends=('gtk3' 'mpv' 'libsecret' 'gcc-libs')
 optdepends=(

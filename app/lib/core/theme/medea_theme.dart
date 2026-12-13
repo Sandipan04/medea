@@ -1,27 +1,45 @@
 import 'package:material_ui/material_ui.dart';
 
+/// Selectable accent presets for the Re:ANIME-inspired dark UI.
+///
+/// The choice is persisted in [AppPreferences] so the whole app can be retinted
+/// without a restart.
+enum MedeaAccent {
+  crimson('Crimson', Color(0xFFE53955)),
+  reanimeLime('Lime', Color(0xFFA3E635));
+
+  const MedeaAccent(this.label, this.color);
+
+  /// Human readable label for the Settings selector.
+  final String label;
+
+  /// The accent swatch used across the UI.
+  final Color color;
+}
+
 /// Re:ANIME-inspired dark palette.
 ///
 /// A high-contrast, clutter-free canvas: near-black obsidian backgrounds,
-/// slightly lifted card surfaces, a hairline border, one crimson accent, and a
-/// two-step text hierarchy.
+/// slightly lifted card surfaces, a hairline border, one accent, and a two-step
+/// text hierarchy.
 abstract final class MedeaColors {
   /// App background / canvas.
-  static const Color background = Color(0xFF0B0D12);
+  static const Color background = Color(0xFF06070A);
 
   /// Elevated card / rail surface.
-  static const Color surface = Color(0xFF141821);
+  static const Color surface = Color(0xFF11141B);
 
-  /// A slightly brighter surface used for hover and nested tiles.
-  static const Color surfaceHigh = Color(0xFF1B2130);
+  /// A slightly brighter surface used for elevated panels and nested tiles.
+  static const Color surfaceHigh = Color(0xFF161A24);
 
-  /// Hairline border around cards and dividers.
-  static const Color border = Color(0xFF222836);
+  /// Crisp 1px border around cards and dividers.
+  static const Color border = Color(0xFF1F2533);
 
-  /// Crisp electric crimson accent.
+  /// Default crimson accent (kept for call sites that need a compile-time
+  /// constant). Prefer [MedeaTheme.accentOf] inside widgets.
   static const Color accent = Color(0xFFE53955);
 
-  /// Low-opacity accent used for selection indicators.
+  /// Low-opacity crimson accent used for legacy selection indicators.
   static const Color accentSoft = Color(0x2EE53955);
 
   /// Primary text.
@@ -47,16 +65,32 @@ abstract final class MedeaTheme {
   /// Horizontal screen padding.
   static const double pagePadding = 24;
 
-  static ThemeData dark() {
+  /// The active accent colour for [context].
+  static Color accentOf(BuildContext context) =>
+      Theme.of(context).colorScheme.primary;
+
+  /// The active low-opacity accent wash for [context].
+  static Color accentSoftOf(BuildContext context) =>
+      accentOf(context).withValues(alpha: 0.16);
+
+  /// On-accent foreground that stays legible for both presets.
+  static Color onAccentOf(MedeaAccent accent) =>
+      accent == MedeaAccent.reanimeLime ? Colors.black : Colors.white;
+
+  static ThemeData dark({MedeaAccent accent = MedeaAccent.crimson}) {
+    final accentColor = accent.color;
+    final onAccent = onAccentOf(accent);
+    final accentSoft = accentColor.withValues(alpha: 0.16);
+
     final scheme =
         ColorScheme.fromSeed(
-          seedColor: MedeaColors.accent,
+          seedColor: accentColor,
           brightness: Brightness.dark,
         ).copyWith(
-          primary: MedeaColors.accent,
-          onPrimary: Colors.white,
-          secondary: MedeaColors.accent,
-          onSecondary: Colors.white,
+          primary: accentColor,
+          onPrimary: onAccent,
+          secondary: accentColor,
+          onSecondary: onAccent,
           surface: MedeaColors.surface,
           onSurface: MedeaColors.textPrimary,
           onSurfaceVariant: MedeaColors.textSecondary,
@@ -75,7 +109,7 @@ abstract final class MedeaTheme {
       scaffoldBackgroundColor: MedeaColors.background,
       canvasColor: MedeaColors.background,
       hoverColor: MedeaColors.surfaceHigh,
-      focusColor: MedeaColors.accentSoft,
+      focusColor: accentSoft,
       iconTheme: const IconThemeData(color: MedeaColors.textPrimary),
       appBarTheme: const AppBarThemeData(
         backgroundColor: MedeaColors.background,
@@ -102,18 +136,18 @@ abstract final class MedeaTheme {
         contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
         border: _outline(MedeaColors.border),
         enabledBorder: _outline(MedeaColors.border),
-        focusedBorder: _outline(MedeaColors.accent),
+        focusedBorder: _outline(accentColor),
       ),
       chipTheme: ChipThemeData(
         backgroundColor: MedeaColors.surface,
-        selectedColor: MedeaColors.accent,
+        selectedColor: accentColor,
         side: const BorderSide(color: MedeaColors.border),
         labelStyle: const TextStyle(
           color: MedeaColors.textSecondary,
           fontSize: 12,
         ),
-        secondaryLabelStyle: const TextStyle(
-          color: Colors.white,
+        secondaryLabelStyle: TextStyle(
+          color: onAccent,
           fontSize: 12,
           fontWeight: FontWeight.w600,
         ),
@@ -136,8 +170,8 @@ abstract final class MedeaTheme {
       ),
       navigationRailTheme: NavigationRailThemeData(
         backgroundColor: MedeaColors.background,
-        indicatorColor: MedeaColors.accentSoft,
-        selectedIconTheme: const IconThemeData(color: MedeaColors.accent),
+        indicatorColor: accentSoft,
+        selectedIconTheme: IconThemeData(color: accentColor),
         unselectedIconTheme: const IconThemeData(
           color: MedeaColors.textSecondary,
         ),
@@ -153,7 +187,7 @@ abstract final class MedeaTheme {
       ),
       navigationBarTheme: NavigationBarThemeData(
         backgroundColor: MedeaColors.surface,
-        indicatorColor: MedeaColors.accentSoft,
+        indicatorColor: accentSoft,
         surfaceTintColor: Colors.transparent,
         elevation: 0,
         labelTextStyle: const WidgetStatePropertyAll<TextStyle>(
@@ -166,7 +200,7 @@ abstract final class MedeaTheme {
         iconTheme: WidgetStateProperty.resolveWith<IconThemeData>((states) {
           final selected = states.contains(WidgetState.selected);
           return IconThemeData(
-            color: selected ? MedeaColors.accent : MedeaColors.textSecondary,
+            color: selected ? accentColor : MedeaColors.textSecondary,
           );
         }),
       ),

@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
+import 'package:path_provider/path_provider.dart';
 
 import 'core/catalog/catalog_models.dart';
 import 'core/catalog/catalog_repository.dart';
@@ -9,16 +11,26 @@ import 'core/catalog/profile_models.dart';
 import 'core/catalog/progress_controller.dart';
 import 'core/config/app_preferences_repository.dart';
 import 'core/config/config_repository.dart';
-import 'core/config/s3_config.dart';
+import 'core/config/integrations_config.dart';
+import 'core/metadata/metadata_service.dart';
+import 'core/metadata/schedule_service.dart';
 import 'core/player/playback_target.dart';
 import 'core/s3/s3_client.dart';
+import 'core/server/medea_server_client.dart';
+import 'core/sources/catalog_aggregator.dart';
 import 'core/sources/local_media_source.dart';
+import 'core/sources/local_override_store.dart';
 import 'core/sources/source_models.dart';
+import 'core/sources/source_registry.dart';
 import 'core/theme/medea_theme.dart';
 import 'features/browse/browse_screen.dart';
 import 'features/details/details_screen.dart';
+import 'features/details/metadata_editor_sheet.dart';
 import 'features/home/home_screen.dart';
+import 'features/schedule/schedule_screen.dart';
 import 'features/setup/setup_screen.dart';
+import 'features/storage/storage_screen.dart';
+import 'features/storage/transfer_sheet.dart';
 import 'features/uploader/uploader_screen.dart';
 import 'features/watch/watch_screen.dart';
 
@@ -37,12 +49,7 @@ class MedeaApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'Medea',
-      debugShowCheckedModeBanner: false,
-      theme: MedeaTheme.dark(),
-      home: const AppRoot(),
-    );
+    return const AppRoot();
   }
 }
 
@@ -58,11 +65,15 @@ class AppRoot extends StatefulWidget {
 class _AppRootState extends State<AppRoot> {
   final ConfigRepository _configRepository = ConfigRepository();
   final AppPreferencesRepository _prefsRepository = AppPreferencesRepository();
+  final SourceRegistryRepository _registryRepository = SourceRegistryRepository();
+  final IntegrationsRepository _integrationsRepository = IntegrationsRepository();
 
-  S3Config? _config;
-  S3Client? _s3;
+  SourceRegistry _registry = SourceRegistry.empty();
+  SourceRuntime? _runtime;
+  IntegrationsConfig _integrations = IntegrationsConfig.empty;
   CatalogRepository? _catalogRepository;
   AppPreferences? _prefs;
+  MedeaAccent _accent = MedeaAccent.crimson;
 
   bool _loading = true;
   int _generation = 0;
@@ -75,18 +86,11 @@ class _AppRootState extends State<AppRoot> {
 
   @override
   void dispose() {
-    _s3?.dispose();
+    _runtime?.dispose();
     super.dispose();
   }
 
   Future<void> _reloadConfig() async {
-    S3Config? config;
-    try {
-      config = await _configRepository.load();
-    } on ConfigStorageException {
-      config = null;
-    }
-
     AppPreferences prefs;
     try {
       prefs = await _prefsRepository.load();
@@ -94,34 +98,68 @@ class _AppRootState extends State<AppRoot> {
       prefs = const AppPreferences(deviceId: '');
     }
 
-    S3Client? nextS3;
-    if (config != null && config.isValid) {
-      nextS3 = S3Client(config: config);
+    SourceRegistry registry;
+    try {
+      registry = await _registryRepository.load();
+    } catch (_) {
+      registry = SourceRegistry.empty();
     }
+
+    IntegrationsConfig integrations;
+    try {
+      integrations = await _integrationsRepository.load();
+    } catch (_) {
+      integrations = IntegrationsConfig.empty;
+    }
+
+    final runtime = SourceRuntime(registry: registry);
 
     // The catalog repository is ALWAYS built so local-only mode works with no
     // S3 client at all.
     final repository = CatalogRepository(
-      s3: nextS3,
+      s3: runtime.s3For(null),
       deviceId: prefs.deviceId,
       profileId: prefs.activeProfileId,
     );
 
     if (!mounted) {
-      nextS3?.dispose();
+      runtime.dispose();
       return;
     }
 
-    final previousS3 = _s3;
+    final previousRuntime = _runtime;
     setState(() {
-      _config = config;
-      _s3 = nextS3;
+      _registry = registry;
+      _runtime = runtime;
+      _integrations = integrations;
       _prefs = prefs;
+      _accent = prefs.accent;
       _catalogRepository = repository;
       _loading = false;
       _generation++;
     });
-    previousS3?.dispose();
+    previousRuntime?.dispose();
+  }
+
+  /// Persists the chosen accent preset and retints the whole app.
+  Future<void> _setAccent(MedeaAccent accent) async {
+    if (accent == _accent) {
+      return;
+    }
+    setState(() => _accent = accent);
+    final prefs = _prefs;
+    if (prefs == null) {
+      return;
+    }
+    final updated = prefs.copyWith(accent: accent);
+    try {
+      await _prefsRepository.save(updated);
+      if (mounted) {
+        setState(() => _prefs = updated);
+      }
+    } catch (error) {
+      debugPrint('AppRoot: failed to persist accent: $error');
+    }
   }
 
   /// Persists the selected profile and reloads the repository binding.
@@ -132,34 +170,55 @@ class _AppRootState extends State<AppRoot> {
     }
     final updated = prefs.copyWith(activeProfileId: profileId);
     await _prefsRepository.save(updated);
+
+    // Keep every raw-S3 source's active profile in sync.
+    final rawS3Sources = _registry.rawS3Sources;
+    if (rawS3Sources.isNotEmpty) {
+      var next = _registry;
+      for (final source in rawS3Sources) {
+        next = next.withEntry(source.copyWith(activeProfileId: profileId));
+      }
+      await _registryRepository.save(next);
+    }
+
     if (!mounted) {
       return;
     }
     await _reloadConfig();
   }
 
-  bool get _hasS3 => _config?.isValid == true && _s3 != null;
-
-  bool get _hasLocal => _prefs?.hasLocalDirectories == true;
-
   @override
   Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'Medea',
+      debugShowCheckedModeBanner: false,
+      theme: MedeaTheme.dark(accent: _accent),
+      home: _buildHome(),
+    );
+  }
+
+  Widget _buildHome() {
     if (_loading) {
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
 
     final prefs = _prefs;
     final catalogRepository = _catalogRepository;
-    if (prefs == null || catalogRepository == null) {
+    final runtime = _runtime;
+    if (prefs == null || catalogRepository == null || runtime == null) {
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
 
-    // Zero-setup first launch: neither local folders nor S3 configured yet.
-    if (!_hasS3 && !_hasLocal) {
+    // Zero-setup first launch: no sources configured yet.
+    if (_registry.isEmpty) {
       return SetupScreen(
         repository: _configRepository,
         prefsRepository: _prefsRepository,
         catalogRepository: catalogRepository,
+        registry: _registry,
+        registryRepository: _registryRepository,
+        integrations: _integrations,
+        integrationsRepository: _integrationsRepository,
         onboarding: true,
         onSaved: _reloadConfig,
       );
@@ -167,14 +226,19 @@ class _AppRootState extends State<AppRoot> {
 
     return MedeaShell(
       key: ValueKey<int>(_generation),
-      config: _config,
-      s3: _s3,
+      registry: _registry,
+      runtime: runtime,
+      integrations: _integrations,
+      integrationsRepository: _integrationsRepository,
+      registryRepository: _registryRepository,
       repository: catalogRepository,
       configRepository: _configRepository,
       prefsRepository: _prefsRepository,
       prefs: prefs,
       onSettingsSaved: _reloadConfig,
       onProfileSelected: _selectProfile,
+      accent: _accent,
+      onAccentChanged: _setAccent,
     );
   }
 }
@@ -200,18 +264,26 @@ class _ShellPage {
 class MedeaShell extends StatefulWidget {
   const MedeaShell({
     super.key,
-    required this.config,
-    required this.s3,
+    required this.registry,
+    required this.runtime,
+    required this.integrations,
+    required this.integrationsRepository,
+    required this.registryRepository,
     required this.repository,
     required this.configRepository,
     required this.prefsRepository,
     required this.prefs,
     required this.onSettingsSaved,
     required this.onProfileSelected,
+    required this.accent,
+    required this.onAccentChanged,
   });
 
-  final S3Config? config;
-  final S3Client? s3;
+  final SourceRegistry registry;
+  final SourceRuntime runtime;
+  final IntegrationsConfig integrations;
+  final IntegrationsRepository integrationsRepository;
+  final SourceRegistryRepository registryRepository;
   final CatalogRepository repository;
   final ConfigRepository configRepository;
   final AppPreferencesRepository prefsRepository;
@@ -219,13 +291,26 @@ class MedeaShell extends StatefulWidget {
   final VoidCallback onSettingsSaved;
   final Future<void> Function(String? profileId) onProfileSelected;
 
+  /// The app-wide accent preset currently applied to the theme.
+  final MedeaAccent accent;
+
+  /// Invoked from Settings when the user changes the accent.
+  final ValueChanged<MedeaAccent> onAccentChanged;
+
   @override
   State<MedeaShell> createState() => _MedeaShellState();
 }
 
 class _MedeaShellState extends State<MedeaShell> {
   int _index = 0;
+
+  /// Sentinel value returned by the profile dialog when the user taps
+  /// "Create Profile". Never a real profile id.
+  static const String _createProfileSentinel = '__create_profile__';
   late final ProgressController _progressController;
+  late final LocalOverrideStore _localOverrideStore;
+  late final MetadataService _metadataService;
+  late final ScheduleService _scheduleService;
 
   MediaCatalog? _catalog;
   bool _loadingCatalog = true;
@@ -233,13 +318,29 @@ class _MedeaShellState extends State<MedeaShell> {
   bool _offline = false;
   ProfileStore _profiles = ProfileStore.empty();
 
+  S3Client? get _primaryS3 => widget.runtime.s3For(null);
+  MedeaServerClient? get _primaryServer => widget.runtime.serverFor(null);
+  bool get _hasRawS3 => _primaryS3 != null;
+
   @override
   void initState() {
     super.initState();
+    _localOverrideStore = LocalOverrideStore();
+    _metadataService = MetadataService(
+      runtime: widget.runtime,
+      integrations: widget.integrations,
+      localOverrideStore: _localOverrideStore,
+    );
+    final server = _primaryServer;
+    _scheduleService = ScheduleService();
     _progressController = ProgressController(
       repository: widget.repository,
       profileId: widget.prefs.activeProfileId,
       deviceId: widget.prefs.deviceId,
+      fetchRemote: server == null ? null : () => server.fetchProgress(),
+      pushRemote: server == null
+          ? null
+          : (progress) => server.upsertProgress(progress),
     );
     unawaited(_loadEverything());
   }
@@ -247,6 +348,7 @@ class _MedeaShellState extends State<MedeaShell> {
   @override
   void dispose() {
     _progressController.dispose();
+    _scheduleService.dispose();
     super.dispose();
   }
 
@@ -257,7 +359,7 @@ class _MedeaShellState extends State<MedeaShell> {
   }
 
   Future<void> _loadProfiles() async {
-    if (widget.s3 == null) {
+    if (_primaryS3 == null) {
       return;
     }
     try {
@@ -271,60 +373,119 @@ class _MedeaShellState extends State<MedeaShell> {
     }
   }
 
-  /// Scans every configured local folder for playable media.
-  Future<List<MediaItem>> _scanLocal() async {
-    final directories = widget.prefs.localDirectories;
-    if (directories.isEmpty) {
-      return const <MediaItem>[];
-    }
-    try {
-      final source = LocalMediaSource(
-        config: LocalSourceConfig(directories: directories),
-      );
-      return await source.scan();
-    } catch (error) {
-      debugPrint('MedeaShell: local scan failed: $error');
-      return const <MediaItem>[];
-    }
-  }
-
-  /// Loads remote items (when S3 is connected) and merges them with local scans.
+  /// Loads every enabled source's catalog concurrently, tolerating any single
+  /// source being unreachable so one dead server or bucket never blocks the
+  /// rest.
   Future<void> _loadCatalog() async {
-    final localItems = await _scanLocal();
-
-    MediaCatalog remote;
-    var offline = false;
-    if (widget.s3 == null) {
-      remote = await widget.repository.loadCatalogFromCache();
-    } else {
-      try {
-        remote = await widget.repository.loadCatalog(forceRefresh: true);
-      } catch (_) {
-        offline = true;
-        remote = await widget.repository.loadCatalogFromCache();
-      }
+    final overrides = await _localOverrideStore.load();
+    var anyOffline = false;
+    final result = await aggregateSourceCatalogs(
+      sources: widget.registry.enabledEntries,
+      load: (source) => _loadSource(source, overrides, () => anyOffline = true),
+    );
+    if (result.hasFailures) {
+      anyOffline = true;
     }
 
     if (!mounted) {
       return;
     }
 
-    final libraries = remote.libraries.isEmpty
+    final libraries = result.libraries.isEmpty
         ? MediaCatalog.initial().libraries
-        : remote.libraries;
+        : result.libraries;
 
     final merged = MediaCatalog(
-      version: remote.version,
+      version: 1,
       updatedAt: DateTime.now().toUtc().toIso8601String(),
       libraries: libraries,
-      items: <MediaItem>[...remote.items, ...localItems],
+      items: result.items,
     );
 
     setState(() {
       _catalog = merged;
       _loadingCatalog = false;
-      _offline = offline;
+      _offline = anyOffline;
     });
+  }
+
+  /// Loads one source's items, falling back to its per-source cache when the
+  /// remote is unreachable.
+  Future<List<MediaItem>> _loadSource(
+    MediaSourceEntry source,
+    Map<String, MediaItem> overrides,
+    VoidCallback markOffline,
+  ) async {
+    if (source is MedeaServerSource) {
+      final client = widget.runtime.serverFor(source.id);
+      if (client == null) {
+        return const <MediaItem>[];
+      }
+      try {
+        final catalog = await client.fetchCatalog(sourceId: source.id);
+        return catalog.items;
+      } catch (error) {
+        debugPrint('MedeaShell: server source "${source.id}" offline: $error');
+        markOffline();
+        final cache = CatalogRepository(
+          s3: null,
+          cacheDirectory: await _cacheDirFor(source.id),
+        );
+        final cached = await cache.loadCatalogFromCache();
+        return <MediaItem>[
+          for (final item in cached.items)
+            item.copyWith(
+              sourceType: MediaSourceType.medeaServer,
+              sourceId: source.id,
+            ),
+        ];
+      }
+    }
+
+    if (source is RawS3Source) {
+      final repository = CatalogRepository(
+        s3: widget.runtime.s3For(source.id),
+        cacheDirectory: await _cacheDirFor(source.id),
+        deviceId: widget.prefs.deviceId,
+      );
+      try {
+        final catalog = await repository.loadCatalog(forceRefresh: true);
+        return catalog.items;
+      } catch (error) {
+        debugPrint('MedeaShell: raw S3 source "${source.id}" offline: $error');
+        markOffline();
+        final cached = await repository.loadCatalogFromCache();
+        return <MediaItem>[
+          for (final item in cached.items)
+            item.copyWith(
+              sourceType: MediaSourceType.rawS3,
+              sourceId: source.id,
+            ),
+        ];
+      }
+    }
+
+    if (source is LocalFolderSource) {
+      try {
+        final local = LocalMediaSource(
+          config: LocalSourceConfig(
+            directories: <String>[source.directoryPath],
+          ),
+          sourceId: source.id,
+        );
+        return await local.scan(overrides: overrides);
+      } catch (error) {
+        debugPrint('MedeaShell: local source "${source.id}" failed: $error');
+        return const <MediaItem>[];
+      }
+    }
+
+    return const <MediaItem>[];
+  }
+
+  Future<Directory> _cacheDirFor(String sourceId) async {
+    final support = await getApplicationSupportDirectory();
+    return Directory('${support.path}/medea/sources/$sourceId');
   }
 
   /// Reloads progress, profiles, and the unified catalog.
@@ -357,22 +518,98 @@ class _MedeaShellState extends State<MedeaShell> {
       MaterialPageRoute<void>(
         builder: (_) => DetailsScreen(
           item: item,
-          s3: widget.s3,
+          s3: widget.runtime.s3For(item.sourceId),
           progressController: _progressController,
           onPlayTarget: _openPlayTarget,
+          onSearchMetadata: (provider, query, isTv) => _metadataService.search(
+            sourceId: item.sourceId,
+            query: query,
+            isTv: isTv,
+            anilist: provider == MetadataProvider.anilist,
+          ),
+          onSaveMetadata: _saveMetadata,
+          onItemUpdated: _patchCatalogItem,
+          scheduleSource: _scheduleService,
+          tmdbToken: widget.integrations.tmdbReadToken,
+          onTransfer: _openTransferForItem,
         ),
       ),
     );
   }
 
+  /// Opens the cross-storage transfer flow for a single item.
+  Future<void> _openTransferForItem(MediaItem item) async {
+    await showTransferSheet(
+      context,
+      runtime: widget.runtime,
+      catalog: _catalog ?? MediaCatalog.initial(),
+      registryRepository: widget.registryRepository,
+      preselectedItem: item,
+      onCompleted: () {
+        unawaited(_loadCatalog());
+      },
+    );
+  }
+
+  /// Pushes the Storage & Transfers screen.
+  void _openStorageScreen() {
+    final catalog = _catalog;
+    if (catalog == null) {
+      return;
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => StorageScreen(
+          runtime: widget.runtime,
+          catalog: catalog,
+          registry: widget.registry,
+          registryRepository: widget.registryRepository,
+          onRegistryChanged: () => unawaited(_loadCatalog()),
+        ),
+      ),
+    );
+  }
+
+  Future<MediaItem> _saveMetadata(MediaItem edited) async {
+    final saved = await _metadataService.saveItem(
+      sourceId: edited.sourceId,
+      item: edited,
+    );
+    if (mounted) {
+      // Patch immediately so Home/Browse show the new poster without waiting for
+      // a full reload, then reconcile in the background.
+      _patchCatalogItem(saved);
+      unawaited(_loadCatalog());
+    }
+    return saved;
+  }
+
+  /// Replaces a single item in the in-memory catalog by id.
+  void _patchCatalogItem(MediaItem updated) {
+    final catalog = _catalog;
+    if (catalog == null) {
+      return;
+    }
+    final items = <MediaItem>[
+      for (final item in catalog.items)
+        item.id == updated.id ? updated : item,
+    ];
+    setState(() => _catalog = catalog.copyWith(items: items));
+  }
+
   void _openPlayTarget(PlaybackTarget target) {
+    final s3 = widget.runtime.s3For(target.sourceId);
+    final serverClient = target.sourceType == MediaSourceType.medeaServer
+        ? widget.runtime.serverFor(target.sourceId)
+        : null;
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => WatchScreen(
           target: target,
-          s3: widget.s3,
+          s3: s3,
+          serverClient: serverClient,
           progressController: _progressController,
-          openSubtitlesApiKey: widget.config?.openSubtitlesApiKey,
+          openSubtitlesApiKey: widget.integrations.openSubtitlesApiKey,
         ),
       ),
     );
@@ -398,7 +635,7 @@ class _MedeaShellState extends State<MedeaShell> {
   }
 
   Future<void> _showProfileSwitcher() async {
-    if (widget.s3 == null) {
+    if (_primaryS3 == null) {
       return;
     }
     if (_profiles.profiles.isEmpty) {
@@ -408,18 +645,22 @@ class _MedeaShellState extends State<MedeaShell> {
       return;
     }
     final profiles = _profiles.profiles;
-    if (profiles.isEmpty) {
-      _showError('No profiles found. Create one in Settings.');
-      return;
-    }
 
     final selectedId = widget.prefs.activeProfileId;
     final result = await showDialog<String>(
       context: context,
       builder: (dialogContext) {
         return SimpleDialog(
-          title: const Text('Switch Profile'),
+          title: const Text('Profiles'),
           children: <Widget>[
+            if (profiles.isEmpty)
+              const Padding(
+                padding: EdgeInsets.fromLTRB(24, 0, 24, 8),
+                child: Text(
+                  'No profiles yet. Create one to separate watch history.',
+                  style: TextStyle(fontSize: 12),
+                ),
+              ),
             for (final profile in profiles)
               SimpleDialogOption(
                 onPressed: () => Navigator.of(dialogContext).pop(profile.id),
@@ -438,12 +679,31 @@ class _MedeaShellState extends State<MedeaShell> {
                   ],
                 ),
               ),
+            const Divider(height: 1),
+            SimpleDialogOption(
+              onPressed: () =>
+                  Navigator.of(dialogContext).pop(_createProfileSentinel),
+              child: Row(
+                children: <Widget>[
+                  const Icon(Icons.add_rounded, size: 18),
+                  const SizedBox(width: 10),
+                  const Text('Create Profile'),
+                ],
+              ),
+            ),
           ],
         );
       },
     );
 
-    if (!mounted || result == null || result == selectedId) {
+    if (!mounted || result == null) {
+      return;
+    }
+    if (result == _createProfileSentinel) {
+      await _createAndSelectProfile();
+      return;
+    }
+    if (result == selectedId) {
       return;
     }
 
@@ -504,6 +764,125 @@ class _MedeaShellState extends State<MedeaShell> {
     }
   }
 
+  /// Prompts for a profile name and optional 4-digit PIN, returning the
+  /// prospective [UserProfile] (not yet persisted) or `null` when cancelled.
+  Future<UserProfile?> _promptCreateProfile() async {
+    final nameController = TextEditingController();
+    final pinController = TextEditingController();
+    String? error;
+    try {
+      return await showDialog<UserProfile>(
+        context: context,
+        builder: (dialogContext) => StatefulBuilder(
+          builder: (dialogContext, setDialogState) => AlertDialog(
+            title: const Text('New Profile'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                TextField(
+                  controller: nameController,
+                  autofocus: true,
+                  textCapitalization: TextCapitalization.words,
+                  decoration: const InputDecoration(labelText: 'Profile name'),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: pinController,
+                  obscureText: true,
+                  keyboardType: TextInputType.number,
+                  maxLength: 4,
+                  decoration: const InputDecoration(
+                    labelText: '4-digit PIN (optional)',
+                  ),
+                ),
+                if (error != null)
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      error!,
+                      style: TextStyle(
+                        color: Theme.of(dialogContext).colorScheme.error,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+            actions: <Widget>[
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () {
+                  final name = nameController.text.trim();
+                  final pin = pinController.text.trim();
+                  if (name.isEmpty) {
+                    setDialogState(() => error = 'Profile name is required.');
+                    return;
+                  }
+                  if (pin.isNotEmpty && !RegExp(r'^\d{4}$').hasMatch(pin)) {
+                    setDialogState(
+                      () => error = 'PIN must be exactly 4 digits.',
+                    );
+                    return;
+                  }
+                  Navigator.of(dialogContext).pop(
+                    UserProfile(
+                      id: generateUuidV4(),
+                      name: name,
+                      pinHash: pin.isEmpty ? null : hashPin(pin),
+                      createdAt: DateTime.now().toUtc().toIso8601String(),
+                    ),
+                  );
+                },
+                child: const Text('Create'),
+              ),
+            ],
+          ),
+        ),
+      );
+    } finally {
+      nameController.dispose();
+      pinController.dispose();
+    }
+  }
+
+  /// Creates a profile (prompting for name + optional PIN), persists it to the
+  /// primary bucket's `meta/profiles.json`, and switches to it immediately.
+  Future<void> _createAndSelectProfile() async {
+    if (_primaryS3 == null) {
+      _showError('Configure a Raw S3 source to create profiles.');
+      return;
+    }
+    final draft = await _promptCreateProfile();
+    if (!mounted || draft == null) {
+      return;
+    }
+    try {
+      final store = await widget.repository.loadProfiles();
+      final duplicate = store.profiles.any(
+        (existing) =>
+            existing.name.toLowerCase() == draft.name.toLowerCase(),
+      );
+      if (duplicate) {
+        _showError('A profile named "${draft.name}" already exists.');
+        return;
+      }
+      final next = store.withProfile(draft).copyWith(
+        updatedAt: DateTime.now().toUtc().toIso8601String(),
+      );
+      await widget.repository.saveProfiles(next);
+      if (!mounted) {
+        return;
+      }
+      await _loadProfiles();
+      await widget.onProfileSelected(draft.id);
+    } catch (error) {
+      _showError('Could not create profile: $error');
+    }
+  }
+
   Widget _offlineBanner() {
     return Material(
       color: Colors.orange.withValues(alpha: 0.16),
@@ -527,7 +906,7 @@ class _MedeaShellState extends State<MedeaShell> {
   }
 
   Widget _profileBadge({required bool compact}) {
-    if (widget.s3 == null) {
+    if (_primaryS3 == null) {
       return const SizedBox.shrink();
     }
     return _ProfileBadge(
@@ -537,8 +916,20 @@ class _MedeaShellState extends State<MedeaShell> {
     );
   }
 
+  /// Compact profile/server badge for the desktop top header bar.
+  Widget _headerStatusBadge() {
+    if (_hasRawS3) {
+      return _profileBadge(compact: false);
+    }
+    final hasServer = _primaryServer != null;
+    return _HeaderChip(
+      icon: hasServer ? Icons.dns_rounded : Icons.folder_outlined,
+      label: hasServer ? 'Server' : 'Local',
+    );
+  }
+
   Widget _bodyWithBanner(Widget body) {
-    if (widget.s3 == null || !_offline) {
+    if (!_offline) {
       return body;
     }
     return Column(
@@ -563,11 +954,14 @@ class _MedeaShellState extends State<MedeaShell> {
         selectedIcon: Icons.home_rounded,
         body: HomeScreen(
           catalog: catalog,
-          s3: widget.s3,
+          s3: _primaryS3,
           progressController: _progressController,
           onOpenItem: _openItem,
           onPlayTarget: _openPlayTarget,
           onRefresh: _refresh,
+          scheduleSource: _scheduleService,
+          onOpenSchedule: () => setState(() => _index = 2),
+          tmdbToken: widget.integrations.tmdbReadToken,
         ),
       ),
       _ShellPage(
@@ -576,19 +970,35 @@ class _MedeaShellState extends State<MedeaShell> {
         selectedIcon: Icons.search_rounded,
         body: BrowseScreen(
           catalog: catalog,
-          s3: widget.s3,
+          s3: _primaryS3,
           onOpenItem: _openItem,
         ),
       ),
-      if (widget.s3 != null)
+      _ShellPage(
+        label: 'Schedule',
+        icon: Icons.calendar_month_outlined,
+        selectedIcon: Icons.calendar_month_rounded,
+        body: ScheduleScreen(
+          scheduleSource: _scheduleService,
+          catalog: catalog,
+          s3: _primaryS3,
+          onOpenItem: _openItem,
+          onPlayTarget: _openPlayTarget,
+          tmdbToken: widget.integrations.tmdbReadToken,
+        ),
+      ),
+      if (_hasRawS3)
         _ShellPage(
           label: 'Upload',
           icon: Icons.cloud_upload_outlined,
           selectedIcon: Icons.cloud_upload_rounded,
           body: UploaderScreen(
-            s3: widget.s3!,
+            s3: _primaryS3!,
             repository: widget.repository,
-            tmdbReadToken: widget.config?.tmdbReadToken,
+            tmdbReadToken: widget.integrations.tmdbReadToken,
+            maxStorageBytes: widget.runtime.rawS3Sources.isEmpty
+                ? null
+                : widget.runtime.rawS3Sources.first.maxStorageBytes,
           ),
         ),
       _ShellPage(
@@ -599,7 +1009,14 @@ class _MedeaShellState extends State<MedeaShell> {
           repository: widget.configRepository,
           prefsRepository: widget.prefsRepository,
           catalogRepository: widget.repository,
+          registry: widget.registry,
+          registryRepository: widget.registryRepository,
+          integrations: widget.integrations,
+          integrationsRepository: widget.integrationsRepository,
           onSaved: widget.onSettingsSaved,
+          accent: widget.accent,
+          onAccentChanged: widget.onAccentChanged,
+          onOpenStorage: _openStorageScreen,
         ),
       ),
     ];
@@ -613,46 +1030,31 @@ class _MedeaShellState extends State<MedeaShell> {
           return Scaffold(
             body: Row(
               children: <Widget>[
-                NavigationRail(
+                _SlimRail(
+                  pages: pages,
                   selectedIndex: safeIndex,
-                  onDestinationSelected: (value) =>
-                      setState(() => _index = value),
-                  labelType: NavigationRailLabelType.all,
-                  leading: Padding(
-                    padding: const EdgeInsets.only(top: 12, bottom: 8),
-                    child: Column(
-                      children: <Widget>[
-                        _RailRefreshButton(
-                          spinning: _refreshing,
-                          onPressed: _refresh,
-                        ),
-                        if (widget.s3 != null) ...[
-                          const SizedBox(height: 8),
-                          _profileBadge(compact: true),
-                        ],
-                      ],
-                    ),
-                  ),
-                  trailing: const Padding(
-                    padding: EdgeInsets.only(top: 12),
-                    child: _RailBrand(),
-                  ),
-                  destinations: <NavigationRailDestination>[
-                    for (final page in pages)
-                      NavigationRailDestination(
-                        icon: Icon(page.icon),
-                        selectedIcon: Icon(page.selectedIcon),
-                        label: Text(page.label),
-                      ),
-                  ],
+                  onSelect: (value) => setState(() => _index = value),
                 ),
-                const VerticalDivider(width: 1),
                 Expanded(
-                  child: _bodyWithBanner(
-                    IndexedStack(
-                      index: safeIndex,
-                      children: <Widget>[for (final page in pages) page.body],
-                    ),
+                  child: Column(
+                    children: <Widget>[
+                      _TopHeaderBar(
+                        onSearch: () => setState(() => _index = 1),
+                        onRefresh: _refresh,
+                        refreshing: _refreshing,
+                        statusBadge: _headerStatusBadge(),
+                      ),
+                      Expanded(
+                        child: _bodyWithBanner(
+                          IndexedStack(
+                            index: safeIndex,
+                            children: <Widget>[
+                              for (final page in pages) page.body,
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ],
@@ -664,7 +1066,7 @@ class _MedeaShellState extends State<MedeaShell> {
           appBar: AppBar(
             title: Text(pages[safeIndex].label),
             actions: <Widget>[
-              if (widget.s3 != null) _profileBadge(compact: true),
+              if (_hasRawS3) _profileBadge(compact: true),
               _AppBarRefreshButton(spinning: _refreshing, onPressed: _refresh),
               const SizedBox(width: 4),
             ],
@@ -768,25 +1170,263 @@ class _ProfileBadge extends StatelessWidget {
   }
 }
 
-/// Refresh control shown at the top of the desktop [NavigationRail].
-class _RailRefreshButton extends StatelessWidget {
-  const _RailRefreshButton({required this.spinning, required this.onPressed});
+/// Slim, icon-only desktop rail with a glowing accent pill on the active
+/// destination.
+class _SlimRail extends StatelessWidget {
+  const _SlimRail({
+    required this.pages,
+    required this.selectedIndex,
+    required this.onSelect,
+  });
 
-  final bool spinning;
-  final Future<void> Function() onPressed;
+  final List<_ShellPage> pages;
+  final int selectedIndex;
+  final ValueChanged<int> onSelect;
 
   @override
   Widget build(BuildContext context) {
-    return IconButton(
-      tooltip: 'Refresh library',
-      onPressed: spinning ? null : () => onPressed(),
-      icon: spinning
-          ? const SizedBox(
-              width: 18,
-              height: 18,
-              child: CircularProgressIndicator(strokeWidth: 2),
-            )
-          : const Icon(Icons.refresh_rounded),
+    final accent = MedeaTheme.accentOf(context);
+    final onAccent = Theme.of(context).colorScheme.onPrimary;
+    return Container(
+      width: 60,
+      decoration: const BoxDecoration(
+        color: MedeaColors.background,
+        border: Border(right: BorderSide(color: MedeaColors.border)),
+      ),
+      child: SafeArea(
+        child: Column(
+          children: <Widget>[
+            const SizedBox(height: 16),
+            Container(
+              width: 34,
+              height: 34,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: accent,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Text(
+                'M',
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w800,
+                  color: onAccent,
+                ),
+              ),
+            ),
+            const SizedBox(height: 22),
+            for (var i = 0; i < pages.length; i++)
+              _RailIcon(
+                icon: i == selectedIndex
+                    ? pages[i].selectedIcon
+                    : pages[i].icon,
+                label: pages[i].label,
+                active: i == selectedIndex,
+                onTap: () => onSelect(i),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _RailIcon extends StatelessWidget {
+  const _RailIcon({
+    required this.icon,
+    required this.label,
+    required this.active,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final bool active;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = MedeaTheme.accentOf(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Tooltip(
+        message: label,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: onTap,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 160),
+            width: 42,
+            height: 42,
+            decoration: BoxDecoration(
+              color: active
+                  ? accent.withValues(alpha: 0.16)
+                  : Colors.transparent,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: active
+                    ? accent.withValues(alpha: 0.5)
+                    : Colors.transparent,
+              ),
+              boxShadow: active
+                  ? <BoxShadow>[
+                      BoxShadow(
+                        color: accent.withValues(alpha: 0.35),
+                        blurRadius: 12,
+                      ),
+                    ]
+                  : null,
+            ),
+            child: Icon(
+              icon,
+              size: 20,
+              color: active ? accent : MedeaColors.textSecondary,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Compact desktop top header: wordmark, quick search, status badge, refresh.
+class _TopHeaderBar extends StatelessWidget {
+  const _TopHeaderBar({
+    required this.onSearch,
+    required this.onRefresh,
+    required this.refreshing,
+    required this.statusBadge,
+  });
+
+  final VoidCallback onSearch;
+  final Future<void> Function() onRefresh;
+  final bool refreshing;
+  final Widget statusBadge;
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = MedeaTheme.accentOf(context);
+    return Container(
+      height: 58,
+      padding: const EdgeInsets.symmetric(horizontal: 20),
+      decoration: const BoxDecoration(
+        color: MedeaColors.background,
+        border: Border(bottom: BorderSide(color: MedeaColors.border)),
+      ),
+      child: Row(
+        children: <Widget>[
+          const Text(
+            'Medea',
+            style: TextStyle(
+              fontSize: 18,
+              fontWeight: FontWeight.w800,
+              letterSpacing: -0.3,
+              color: MedeaColors.textPrimary,
+            ),
+          ),
+          const SizedBox(width: 6),
+          Container(
+            width: 6,
+            height: 6,
+            decoration: BoxDecoration(color: accent, shape: BoxShape.circle),
+          ),
+          const Spacer(),
+          _HeaderSearchTrigger(onTap: onSearch),
+          const SizedBox(width: 12),
+          statusBadge,
+          const SizedBox(width: 4),
+          _AppBarRefreshButton(spinning: refreshing, onPressed: onRefresh),
+        ],
+      ),
+    );
+  }
+}
+
+class _HeaderSearchTrigger extends StatelessWidget {
+  const _HeaderSearchTrigger({required this.onTap});
+
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(8),
+      onTap: onTap,
+      child: Container(
+        height: 34,
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        decoration: BoxDecoration(
+          color: MedeaColors.surface,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: MedeaColors.border),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            const Icon(
+              Icons.search_rounded,
+              size: 16,
+              color: MedeaColors.textSecondary,
+            ),
+            const SizedBox(width: 8),
+            const Text(
+              'Search',
+              style: TextStyle(
+                fontSize: 12,
+                color: MedeaColors.textSecondary,
+              ),
+            ),
+            const SizedBox(width: 14),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+              decoration: BoxDecoration(
+                color: MedeaColors.surfaceHigh,
+                borderRadius: BorderRadius.circular(4),
+              ),
+              child: const Text(
+                '/',
+                style: TextStyle(
+                  fontSize: 10,
+                  color: MedeaColors.textSecondary,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _HeaderChip extends StatelessWidget {
+  const _HeaderChip({required this.icon, required this.label});
+
+  final IconData icon;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: MedeaColors.surface,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: MedeaColors.border),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Icon(icon, size: 14, color: MedeaColors.textSecondary),
+          const SizedBox(width: 6),
+          Text(
+            label,
+            style: const TextStyle(
+              fontSize: 12,
+              color: MedeaColors.textPrimary,
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -810,30 +1450,6 @@ class _AppBarRefreshButton extends StatelessWidget {
               child: CircularProgressIndicator(strokeWidth: 2),
             )
           : const Icon(Icons.refresh_rounded),
-    );
-  }
-}
-
-/// Wordmark shown at the bottom of the desktop rail.
-class _RailBrand extends StatelessWidget {
-  const _RailBrand();
-
-  @override
-  Widget build(BuildContext context) {
-    return RotatedBox(
-      quarterTurns: 3,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 8),
-        child: Text(
-          'MEDEA',
-          style: TextStyle(
-            fontSize: 12,
-            fontWeight: FontWeight.w700,
-            letterSpacing: 4,
-            color: MedeaColors.textSecondary.withValues(alpha: 0.7),
-          ),
-        ),
-      ),
     );
   }
 }
