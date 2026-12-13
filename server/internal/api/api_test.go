@@ -8,16 +8,19 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/Sandipan04/medea/server/internal/api"
 	"github.com/Sandipan04/medea/server/internal/auth"
 	"github.com/Sandipan04/medea/server/internal/db"
+	"github.com/Sandipan04/medea/server/internal/s3"
 )
 
 type testEnv struct {
 	server *httptest.Server
+	srv    *api.Server
 	db     *db.DB
 }
 
@@ -36,7 +39,7 @@ func newTestEnv(t *testing.T) *testEnv {
 		ts.Close()
 		database.Close()
 	})
-	return &testEnv{server: ts, db: database}
+	return &testEnv{server: ts, srv: srv, db: database}
 }
 
 // do performs an HTTP request, optionally with a JSON body and bearer token,
@@ -125,6 +128,38 @@ func decodeJSONMap(t *testing.T, data []byte) map[string]any {
 		t.Fatalf("decode json (%s): %v", data, err)
 	}
 	return out
+}
+
+// createTestStorage registers a storage node and returns its id.
+func createTestStorage(t *testing.T, env *testEnv, adminToken string) string {
+	t.Helper()
+	status, body := env.do(t, http.MethodPost, "/api/admin/storages", adminToken, map[string]any{
+		"name":      "garage",
+		"endpoint":  "http://127.0.0.1:3900",
+		"bucket":    "media",
+		"region":    "garage",
+		"accessKey": "AKID",
+		"secretKey": "secret",
+		"pathStyle": true,
+	})
+	if status != http.StatusOK {
+		t.Fatalf("create storage status = %d, body = %s", status, body)
+	}
+	stored := decodeJSONMap(t, body)["storage"].(map[string]any)
+	id, _ := stored["id"].(string)
+	if id == "" {
+		t.Fatalf("storage id missing: %s", body)
+	}
+	return id
+}
+
+func containsKey(keys []string, want string) bool {
+	for _, key := range keys {
+		if key == want {
+			return true
+		}
+	}
+	return false
 }
 
 func TestAuthFlowAndAdminEnforcement(t *testing.T) {
@@ -371,5 +406,148 @@ func TestStoragesNeverLeakSecretsAndPresignStreams(t *testing.T) {
 	if !strings.Contains(upload["url"].(string), "X-Amz-SignedHeaders=content-type%3Bhost") &&
 		!strings.Contains(upload["url"].(string), "X-Amz-SignedHeaders=content-type;host") {
 		t.Errorf("upload presign did not sign content-type: %s", upload["url"])
+	}
+}
+
+func TestDeleteItemFilesEnforcesAdminAndDeletesObjects(t *testing.T) {
+	env := newTestEnv(t)
+	adminToken := env.setupAdmin(t)
+	env.createUser(t, adminToken, "bob", "user")
+	bobToken := env.login(t, "bob", "password123")
+
+	storageID := createTestStorage(t, env, adminToken)
+
+	var mu sync.Mutex
+	deleted := []string{}
+	env.srv.DeleteObjects = func(node s3.StorageNode, keys []string) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if node.ID != storageID {
+			t.Errorf("delete called with node %q, want %q", node.ID, storageID)
+		}
+		deleted = append(deleted, keys...)
+		return nil
+	}
+
+	status, body := env.do(t, http.MethodPost, "/api/catalog/items", adminToken, map[string]any{
+		"id": "series-1", "libraryId": "series", "type": "series", "title": "Show",
+		"storageId":   storageID,
+		"posterKey":   "media/series/show/poster.jpg",
+		"backdropKey": "media/series/show/backdrop.jpg",
+		"episodes": []map[string]any{{
+			"id": "ep-1", "seasonNumber": 1, "episodeNumber": 1, "title": "Pilot",
+			"storageKey": "media/series/show/s01e01.mkv",
+			"subtitles":  []map[string]any{{"id": "sub-1", "lang": "en", "storageKey": "media/series/show/s01e01.en.srt"}},
+		}},
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("upsert status = %d, body = %s", status, body)
+	}
+
+	// A regular user cannot delete catalog items.
+	status, _ = env.do(t, http.MethodDelete, "/api/catalog/items/series-1?deleteFiles=true", bobToken, nil)
+	if status != http.StatusForbidden {
+		t.Fatalf("non-admin delete status = %d, want 403", status)
+	}
+	mu.Lock()
+	if len(deleted) != 0 {
+		t.Errorf("object deletion ran for a non-admin request: %v", deleted)
+	}
+	mu.Unlock()
+
+	status, body = env.do(t, http.MethodDelete, "/api/catalog/items/series-1?deleteFiles=true", adminToken, nil)
+	if status != http.StatusNoContent {
+		t.Fatalf("admin delete status = %d, body = %s", status, body)
+	}
+
+	mu.Lock()
+	got := append([]string(nil), deleted...)
+	mu.Unlock()
+	for _, want := range []string{
+		"media/series/show/poster.jpg",
+		"media/series/show/backdrop.jpg",
+		"media/series/show/s01e01.mkv",
+		"media/series/show/s01e01.en.srt",
+	} {
+		if !containsKey(got, want) {
+			t.Errorf("expected %q in deleted keys %v", want, got)
+		}
+	}
+
+	if _, err := env.db.GetMediaItem("series-1"); err == nil {
+		t.Fatalf("item row survived deletion")
+	}
+}
+
+func TestDeleteEpisodeFilesEnforcesAdminAndRemovesSingleEpisode(t *testing.T) {
+	env := newTestEnv(t)
+	adminToken := env.setupAdmin(t)
+	storageID := createTestStorage(t, env, adminToken)
+
+	var mu sync.Mutex
+	deleted := []string{}
+	env.srv.DeleteObjects = func(node s3.StorageNode, keys []string) error {
+		mu.Lock()
+		defer mu.Unlock()
+		deleted = append(deleted, keys...)
+		return nil
+	}
+
+	status, body := env.do(t, http.MethodPost, "/api/catalog/items", adminToken, map[string]any{
+		"id": "series-2", "libraryId": "series", "type": "series", "title": "Show Two",
+		"storageId": storageID,
+		"episodes": []map[string]any{
+			{
+				"id": "ep-a", "seasonNumber": 1, "episodeNumber": 1, "title": "One",
+				"storageKey": "media/series/two/s01e01.mkv",
+				"subtitles":  []map[string]any{{"id": "sub-a", "lang": "en", "storageKey": "media/series/two/s01e01.en.srt"}},
+			},
+			{
+				"id": "ep-b", "seasonNumber": 1, "episodeNumber": 2, "title": "Two",
+				"storageKey": "media/series/two/s01e02.mkv",
+			},
+		},
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("upsert status = %d, body = %s", status, body)
+	}
+
+	env.createUser(t, adminToken, "sue", "user")
+	sueToken := env.login(t, "sue", "password123")
+	status, _ = env.do(t, http.MethodDelete, "/api/catalog/episodes/ep-a?deleteFiles=true", sueToken, nil)
+	if status != http.StatusForbidden {
+		t.Fatalf("non-admin episode delete status = %d, want 403", status)
+	}
+	mu.Lock()
+	if len(deleted) != 0 {
+		t.Errorf("object deletion ran for a non-admin request: %v", deleted)
+	}
+	mu.Unlock()
+
+	status, body = env.do(t, http.MethodDelete, "/api/catalog/episodes/ep-a?deleteFiles=true", adminToken, nil)
+	if status != http.StatusNoContent {
+		t.Fatalf("admin episode delete status = %d, body = %s", status, body)
+	}
+
+	mu.Lock()
+	got := append([]string(nil), deleted...)
+	mu.Unlock()
+	for _, want := range []string{
+		"media/series/two/s01e01.mkv",
+		"media/series/two/s01e01.en.srt",
+	} {
+		if !containsKey(got, want) {
+			t.Errorf("expected %q in deleted keys %v", want, got)
+		}
+	}
+	if containsKey(got, "media/series/two/s01e02.mkv") {
+		t.Errorf("sibling episode file was deleted: %v", got)
+	}
+
+	if _, _, err := env.db.GetEpisode("ep-a"); err == nil {
+		t.Fatalf("episode row survived deletion")
+	}
+	if _, _, err := env.db.GetEpisode("ep-b"); err != nil {
+		t.Fatalf("sibling episode was removed: %v", err)
 	}
 }

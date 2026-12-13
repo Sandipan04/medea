@@ -46,6 +46,18 @@ query ($search: String) {
 }
 ''';
 
+  static const String _streamingEpisodesQuery = r'''
+query ($id: Int) {
+  Media(id: $id, type: ANIME) {
+    streamingEpisodes {
+      title
+      thumbnail
+      url
+    }
+  }
+}
+''';
+
   final http.Client _http;
 
   /// Releases the underlying HTTP client.
@@ -108,6 +120,86 @@ query ($search: String) {
         .whereType<Map>()
         .map((raw) => _mapResult(Map<String, dynamic>.from(raw)))
         .toList(growable: false);
+  }
+
+  /// Fetches the show's streaming episode list and maps it to
+  /// [EpisodeMetadata]. AniList has no season concept, so every entry is
+  /// attributed to season 1; episode numbers are parsed from the title (falling
+  /// back to the list order).
+  Future<List<EpisodeMetadata>> fetchStreamingEpisodes(int mediaId) async {
+    final response = await _http.post(
+      Uri.parse(endpoint),
+      headers: <String, String>{
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+      },
+      body: jsonEncode(<String, dynamic>{
+        'query': _streamingEpisodesQuery,
+        'variables': <String, dynamic>{'id': mediaId},
+      }),
+    );
+
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw AniListException(
+        'AniList episode lookup failed for $mediaId',
+        statusCode: response.statusCode,
+      );
+    }
+
+    final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+    if (decoded is! Map) {
+      return const <EpisodeMetadata>[];
+    }
+    final data = decoded['data'];
+    if (data is! Map) {
+      final errors = decoded['errors'];
+      if (errors is List && errors.isNotEmpty) {
+        final first = errors.first;
+        final message = first is Map
+            ? first['message']?.toString()
+            : first.toString();
+        throw AniListException(message ?? 'Unknown AniList error');
+      }
+      return const <EpisodeMetadata>[];
+    }
+    final media = data['Media'];
+    if (media is! Map) {
+      return const <EpisodeMetadata>[];
+    }
+    final episodes = media['streamingEpisodes'];
+    if (episodes is! List) {
+      return const <EpisodeMetadata>[];
+    }
+
+    final result = <EpisodeMetadata>[];
+    var index = 0;
+    for (final raw in episodes.whereType<Map>()) {
+      index += 1;
+      final json = Map<String, dynamic>.from(raw);
+      final title = json['title']?.toString();
+      final thumbnail = json['thumbnail']?.toString();
+      result.add(
+        EpisodeMetadata(
+          seasonNumber: 1,
+          episodeNumber: _episodeNumberFromTitle(title) ?? index,
+          title: (title == null || title.trim().isEmpty) ? null : title,
+          stillUrl: (thumbnail == null || thumbnail.isEmpty)
+              ? null
+              : thumbnail,
+        ),
+      );
+    }
+    return result;
+  }
+
+  /// Best-effort episode number parsed from an AniList streaming title such as
+  /// `Episode 3 - ...`.
+  static int? _episodeNumberFromTitle(String? title) {
+    if (title == null || title.isEmpty) {
+      return null;
+    }
+    final match = RegExp(r'(\d+)').firstMatch(title);
+    return match == null ? null : int.tryParse(match.group(1)!);
   }
 
   MetadataSearchResult _mapResult(Map<String, dynamic> json) {

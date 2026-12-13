@@ -13,6 +13,7 @@ import (
 
 	"github.com/Sandipan04/medea/server/internal/auth"
 	"github.com/Sandipan04/medea/server/internal/db"
+	"github.com/Sandipan04/medea/server/internal/s3"
 )
 
 const maxBodyBytes = 8 << 20 // 8 MiB; catalog upserts can be sizeable.
@@ -23,6 +24,10 @@ type Server struct {
 	JWT       *auth.Manager
 	TMDBToken string
 	HTTP      *http.Client
+
+	// DeleteObjects removes the given keys from a storage node. It defaults to
+	// the real S3 implementation and is overridden in tests to record calls.
+	DeleteObjects func(node s3.StorageNode, keys []string) error
 }
 
 // NewServer builds a Server. A nil client gets a sane default.
@@ -30,7 +35,13 @@ func NewServer(database *db.DB, jwt *auth.Manager, tmdbToken string, client *htt
 	if client == nil {
 		client = &http.Client{Timeout: 15 * time.Second}
 	}
-	return &Server{DB: database, JWT: jwt, TMDBToken: strings.TrimSpace(tmdbToken), HTTP: client}
+	return &Server{
+		DB:            database,
+		JWT:           jwt,
+		TMDBToken:     strings.TrimSpace(tmdbToken),
+		HTTP:          client,
+		DeleteObjects: s3.DeleteObjects,
+	}
 }
 
 // Handler returns the fully routed HTTP handler.
@@ -41,6 +52,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("POST /api/auth/setup", s.handleSetup)
 	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
+
+	// Local disk storage driver: signed, short-lived stream and upload endpoints.
+	mux.HandleFunc("GET /api/local-stream", s.handleLocalStream)
+	mux.HandleFunc("PUT /api/local-upload", s.handleLocalUpload)
 
 	// Authenticated.
 	mux.Handle("GET /api/auth/me", s.authed(http.HandlerFunc(s.handleMe)))
@@ -55,11 +70,13 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/admin/users", s.admin(http.HandlerFunc(s.handleListUsers)))
 	mux.Handle("POST /api/admin/users", s.admin(http.HandlerFunc(s.handleCreateUser)))
 	mux.Handle("DELETE /api/admin/users", s.admin(http.HandlerFunc(s.handleDeleteUser)))
+	mux.Handle("PUT /api/admin/users/{id}/storages", s.admin(http.HandlerFunc(s.handleUpdateUserStorageAccess)))
 	mux.Handle("GET /api/admin/storages", s.admin(http.HandlerFunc(s.handleListStorages)))
 	mux.Handle("POST /api/admin/storages", s.admin(http.HandlerFunc(s.handleUpsertStorage)))
 	mux.Handle("DELETE /api/admin/storages", s.admin(http.HandlerFunc(s.handleDeleteStorage)))
 	mux.Handle("POST /api/catalog/items", s.admin(http.HandlerFunc(s.handleUpsertItem)))
 	mux.Handle("DELETE /api/catalog/items/{id}", s.admin(http.HandlerFunc(s.handleDeleteItem)))
+	mux.Handle("DELETE /api/catalog/episodes/{id}", s.admin(http.HandlerFunc(s.handleDeleteEpisode)))
 	mux.Handle("POST /api/uploads/presign", s.admin(http.HandlerFunc(s.handleUploadPresign)))
 
 	return mux

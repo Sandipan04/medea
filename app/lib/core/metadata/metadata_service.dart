@@ -120,7 +120,51 @@ class MetadataService {
     }
   }
 
-  /// Persists the edited [item] to the source that owns it and returns it.
+  /// Fetches per-episode metadata for [item]'s [seasonNumber] from the best
+  /// available provider.
+  ///
+  /// * Anime with an `anilistId` resolves through AniList's streaming episode
+  ///   list.
+  /// * Otherwise a `tmdbId` plus a configured TMDB token resolves through
+  ///   `/tv/{id}/season/{season}`.
+  ///
+  /// Returns an empty list when no provider/id is available.
+  Future<List<EpisodeMetadata>> fetchEpisodeDetails(
+    MediaItem item, {
+    required int seasonNumber,
+  }) async {
+    final anilistId = item.anilistId;
+    final preferAniList =
+        anilistId != null &&
+        (item.libraryId == 'anime' || item.tmdbId == null);
+    if (preferAniList) {
+      final client = AniListClient();
+      try {
+        return await client.fetchStreamingEpisodes(anilistId);
+      } catch (error) {
+        debugPrint('MetadataService: AniList episode lookup failed: $error');
+      } finally {
+        client.dispose();
+      }
+    }
+
+    final tmdbId = item.tmdbId;
+    if (tmdbId != null && integrations.hasTmdb) {
+      final client = TmdbClient(readToken: integrations.tmdbReadToken!);
+      try {
+        return await client.fetchSeasonDetails(
+          tvId: tmdbId,
+          seasonNumber: seasonNumber,
+        );
+      } catch (error) {
+        debugPrint('MetadataService: TMDB season lookup failed: $error');
+      } finally {
+        client.dispose();
+      }
+    }
+
+    return const <EpisodeMetadata>[];
+  }
   ///
   /// When [sourceId] is unknown, the owning source is inferred from
   /// [MediaItem.sourceType] so a locally edited item still lands in the right

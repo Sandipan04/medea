@@ -254,6 +254,7 @@ class RawS3Source extends MediaSourceEntry {
     required this.s3Config,
     this.activeProfileId,
     this.maxStorageBytes,
+    this.allowDelete = false,
     super.enabled,
   });
 
@@ -265,6 +266,11 @@ class RawS3Source extends MediaSourceEntry {
   /// Optional per-endpoint storage quota in bytes. `null` means unlimited.
   @override
   final int? maxStorageBytes;
+
+  /// Whether the user has explicitly enabled destructive operations (deleting
+  /// catalog items and their S3 objects) for this bucket. Off by default so a
+  /// mis-shared or read-only bucket is never mutated accidentally.
+  final bool allowDelete;
 
   @override
   SourceKind get kind => SourceKind.rawS3;
@@ -278,6 +284,7 @@ class RawS3Source extends MediaSourceEntry {
     S3Config? s3Config,
     Object? activeProfileId = _unsetSourceValue,
     Object? maxStorageBytes = _unsetSourceValue,
+    bool? allowDelete,
     bool? enabled,
   }) {
     return RawS3Source(
@@ -290,6 +297,7 @@ class RawS3Source extends MediaSourceEntry {
       maxStorageBytes: identical(maxStorageBytes, _unsetSourceValue)
           ? this.maxStorageBytes
           : maxStorageBytes as int?,
+      allowDelete: allowDelete ?? this.allowDelete,
       enabled: enabled ?? this.enabled,
     );
   }
@@ -302,6 +310,7 @@ class RawS3Source extends MediaSourceEntry {
     's3Config': s3Config.toJson(),
     'activeProfileId': activeProfileId,
     'maxStorageBytes': maxStorageBytes,
+    'allowDelete': allowDelete,
     'enabled': enabled,
   };
 
@@ -314,6 +323,7 @@ class RawS3Source extends MediaSourceEntry {
     'bucket': s3Config.bucket,
     'activeProfileId': activeProfileId,
     'maxStorageBytes': maxStorageBytes,
+    'allowDelete': allowDelete,
     'enabled': enabled,
   };
 
@@ -334,6 +344,7 @@ class RawS3Source extends MediaSourceEntry {
       s3Config: config,
       activeProfileId: (profile == null || profile.isEmpty) ? null : profile,
       maxStorageBytes: _asInt(json['maxStorageBytes']),
+      allowDelete: json['allowDelete'] == true,
       enabled: json['enabled'] != false,
     );
   }

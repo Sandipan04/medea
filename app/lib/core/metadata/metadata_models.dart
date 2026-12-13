@@ -58,3 +58,52 @@ class MetadataSearchResult {
     return 'MetadataSearchResult($source:$externalId, "$title", $year)';
   }
 }
+
+/// Per-episode metadata resolved from an external provider (TMDB / AniList).
+///
+/// Every field except the season/episode numbers is optional so a provider that
+/// only knows a subset (e.g. AniList's `streamingEpisodes`) can contribute what
+/// it has without clobbering data already present on the local episode.
+@immutable
+class EpisodeMetadata {
+  const EpisodeMetadata({
+    required this.seasonNumber,
+    required this.episodeNumber,
+    this.title,
+    this.overview,
+    this.airDate,
+    this.stillUrl,
+    this.runtimeMin,
+  });
+
+  final int seasonNumber;
+  final int episodeNumber;
+  final String? title;
+  final String? overview;
+
+  /// ISO-8601 air date when known.
+  final String? airDate;
+
+  /// Absolute still image URL (TMDB `w300`, AniList thumbnail).
+  final String? stillUrl;
+
+  /// Episode runtime in minutes when known.
+  final int? runtimeMin;
+
+  Map<String, dynamic> toJson() {
+    return <String, dynamic>{
+      'seasonNumber': seasonNumber,
+      'episodeNumber': episodeNumber,
+      'title': title,
+      'overview': overview,
+      'airDate': airDate,
+      'stillUrl': stillUrl,
+      'runtimeMin': runtimeMin,
+    };
+  }
+
+  @override
+  String toString() {
+    return 'EpisodeMetadata(S$seasonNumber E$episodeNumber, "$title")';
+  }
+}

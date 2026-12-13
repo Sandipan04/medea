@@ -1,18 +1,21 @@
 // Command medea-server is the Medea hub: a tiny, zero-cgo Go service that
 // handles auth, the catalog, watch progress, metadata proxying and short-lived
-// S3 presigning. It never proxies video bytes.
+// S3/Azure/local presigning. It never proxies video bytes except for the local
+// disk driver, where it streams the file it already owns.
 //
 // It also exposes a couple of small operational subcommands so an install can
 // be bootstrapped without the web UI:
 //
 //	medea-server                     # run the HTTP server (default)
 //	medea-server create-admin ...    # create/update an admin account
+//	medea-server add-storage ...     # register a storage node (idempotent)
 //	medea-server version             # print the version
 package main
 
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"flag"
@@ -29,18 +32,20 @@ import (
 	"github.com/Sandipan04/medea/server/internal/api"
 	"github.com/Sandipan04/medea/server/internal/auth"
 	"github.com/Sandipan04/medea/server/internal/db"
+	"github.com/Sandipan04/medea/server/internal/s3"
 )
 
 // version is the build version. Override at link time with:
 //
 //	go build -ldflags "-X main.version=1.2.3" ./cmd/medea-server
-var version = "2.0.0"
+var version = "2.1.0"
 
 const usage = `medea-server — Medea hub service
 
 Usage:
   medea-server [serve]              Run the HTTP server (default).
   medea-server create-admin [flags] Create or update an admin account.
+  medea-server add-storage [flags]  Register a storage node (idempotent).
   medea-server version              Print the version and exit.
   medea-server help                 Show this help.
 
@@ -48,6 +53,17 @@ create-admin flags:
   --data-dir <path>   Directory holding medea.db (default ./data)
   --username <name>   Admin username (required)
   --password <pass>   Admin password, at least 6 characters (required)
+
+add-storage flags:
+  --data-dir <path>   Directory holding medea.db (default ./data)
+  --name <name>       Storage node name (required)
+  --type <type>       local | s3 | azure_blob (default local)
+  --endpoint <value>  Local root path, S3 endpoint, or Azure blob service URL
+  --bucket <value>    S3 bucket or Azure container
+  --region <value>    S3 region (default garage)
+  --access-key <val>  S3 access key id or Azure storage account name
+  --secret-key <val>  S3 secret key or Azure base64 account key
+  --max-gb <n>        Optional storage quota in GB (0 = unlimited)
 `
 
 type config struct {
@@ -63,6 +79,11 @@ func main() {
 		case "create-admin":
 			if err := runCreateAdmin(os.Args[2:]); err != nil {
 				log.Fatalf("medea-server: create-admin: %v", err)
+			}
+			return
+		case "add-storage":
+			if err := runAddStorage(os.Args[2:]); err != nil {
+				log.Fatalf("medea-server: add-storage: %v", err)
 			}
 			return
 		case "version", "--version", "-version":
@@ -141,6 +162,137 @@ func runCreateAdmin(args []string) error {
 		fmt.Printf("medea-server: updated existing admin user %q in %s\n", name, target)
 	}
 	return nil
+}
+
+// runAddStorage registers a storage node from the command line. It is designed
+// for install.sh: the node id is derived deterministically from the name and
+// type, so re-running the installer updates the same row instead of creating
+// duplicates.
+func runAddStorage(args []string) error {
+	fs := flag.NewFlagSet("add-storage", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	dataDir := fs.String("data-dir", envOr("MEDEA_DATA_DIR", "./data"), "directory holding medea.db")
+	name := fs.String("name", "", "storage node name (required)")
+	typeFlag := fs.String("type", "local", "storage type: local, s3, azure_blob")
+	endpoint := fs.String("endpoint", "", "local root path, S3 endpoint, or Azure blob service URL")
+	bucket := fs.String("bucket", "", "S3 bucket or Azure container")
+	region := fs.String("region", "", "S3 region (default garage)")
+	accessKey := fs.String("access-key", "", "S3 access key id or Azure storage account name")
+	secretKey := fs.String("secret-key", "", "S3 secret key or Azure base64 account key")
+	maxGB := fs.Int64("max-gb", 0, "optional storage quota in GB (0 = unlimited)")
+	fs.Usage = func() {
+		fmt.Fprintln(fs.Output(), "Usage: medea-server add-storage --name <name> --type <local|s3|azure_blob> [flags]")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+	}
+
+	storageName := strings.TrimSpace(*name)
+	if storageName == "" {
+		return errors.New("--name is required")
+	}
+	storageType := normalizeStorageTypeCLI(*typeFlag)
+	storageEndpoint := strings.TrimSpace(*endpoint)
+	if storageEndpoint == "" {
+		return errors.New("--endpoint is required")
+	}
+
+	node := s3.StorageNode{
+		Name:      storageName,
+		Type:      storageType,
+		Endpoint:  storageEndpoint,
+		Bucket:    strings.TrimSpace(*bucket),
+		Region:    strings.TrimSpace(*region),
+		AccessKey: strings.TrimSpace(*accessKey),
+		SecretKey: *secretKey,
+	}
+
+	switch storageType {
+	case "local":
+		if node.Bucket == "" {
+			node.Bucket = storageName
+		}
+		if node.Region == "" {
+			node.Region = "local"
+		}
+		// Make sure the root directory exists so the first upload succeeds.
+		if err := os.MkdirAll(storageEndpoint, 0o750); err != nil {
+			return fmt.Errorf("create local storage dir: %w", err)
+		}
+	case "azure_blob":
+		if node.Bucket == "" || node.AccessKey == "" || node.SecretKey == "" {
+			return errors.New("--bucket, --access-key and --secret-key are required for azure_blob")
+		}
+		if node.Region == "" {
+			node.Region = "azure"
+		}
+	default:
+		if node.Bucket == "" || node.AccessKey == "" || node.SecretKey == "" {
+			return errors.New("--bucket, --access-key and --secret-key are required for s3")
+		}
+		if node.Region == "" {
+			node.Region = "garage"
+		}
+	}
+
+	node.ID = storageCLIID(storageName, storageType)
+	if *maxGB > 0 {
+		bytes := *maxGB * 1024 * 1024 * 1024
+		node.MaxStorageBytes = &bytes
+	}
+
+	dir := strings.TrimSpace(*dataDir)
+	if dir == "" {
+		return errors.New("--data-dir must not be empty")
+	}
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return fmt.Errorf("create data dir: %w", err)
+	}
+
+	database, err := db.Open(filepath.Join(dir, "medea.db"))
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	defer database.Close()
+
+	_, existedErr := database.GetStorage(node.ID)
+	existed := existedErr == nil
+
+	if err := database.UpsertStorage(node); err != nil {
+		return err
+	}
+
+	verb := "created"
+	if existed {
+		verb = "updated"
+	}
+	fmt.Printf("medea-server: %s %s storage %q (id %s) in %s\n",
+		verb, storageType, storageName, node.ID, dir)
+	return nil
+}
+
+// normalizeStorageTypeCLI mirrors the API's storage-type normalization so the
+// CLI accepts the same spellings.
+func normalizeStorageTypeCLI(t string) string {
+	switch strings.ToLower(strings.TrimSpace(t)) {
+	case "local", "localfs", "disk", "local_disk":
+		return "local"
+	case "azure", "azure_blob", "azureblob", "azure-blob", "blob":
+		return "azure_blob"
+	default:
+		return "s3"
+	}
+}
+
+// storageCLIID derives a stable id from the name and type so add-storage is
+// idempotent across installer runs.
+func storageCLIID(name, storageType string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(name)) + "|" + storageType))
+	return "cli-" + hex.EncodeToString(sum[:8])
 }
 
 func runServer() {

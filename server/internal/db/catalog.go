@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -28,6 +29,9 @@ type Episode struct {
 	FileName      string     `json:"fileName"`
 	SizeBytes     int64      `json:"sizeBytes"`
 	DurationSec   *int       `json:"durationSec"`
+	AirDate       *string    `json:"airDate"`
+	StillURL      *string    `json:"stillUrl"`
+	RuntimeMin    *int       `json:"runtimeMin"`
 	Subtitles     []Subtitle `json:"subtitles"`
 	AddedAt       string     `json:"addedAt"`
 }
@@ -166,19 +170,24 @@ func (d *DB) UpsertMediaItem(item MediaItem) error {
 		}
 		if _, err := tx.Exec(
 			`INSERT INTO episodes
-			    (id, media_item_id, season_number, episode_number, title, storage_key, subtitles_json, duration_sec, size_bytes)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			    (id, media_item_id, season_number, episode_number, title, overview, storage_key, subtitles_json, duration_sec, size_bytes, air_date, still_url, runtime_min)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(id) DO UPDATE SET
 			    media_item_id  = excluded.media_item_id,
 			    season_number  = excluded.season_number,
 			    episode_number = excluded.episode_number,
 			    title          = excluded.title,
+			    overview       = excluded.overview,
 			    storage_key    = excluded.storage_key,
 			    subtitles_json = excluded.subtitles_json,
 			    duration_sec   = excluded.duration_sec,
-			    size_bytes     = excluded.size_bytes`,
-			ep.ID, item.ID, ep.SeasonNumber, ep.EpisodeNumber, ep.Title,
+			    size_bytes     = excluded.size_bytes,
+			    air_date       = excluded.air_date,
+			    still_url      = excluded.still_url,
+			    runtime_min    = excluded.runtime_min`,
+			ep.ID, item.ID, ep.SeasonNumber, ep.EpisodeNumber, ep.Title, ep.Overview,
 			ep.StorageKey, subsJSON, nullInt(ep.DurationSec), nullInt64Value(ep.SizeBytes),
+			nullString(ep.AirDate), nullString(ep.StillURL), nullInt(ep.RuntimeMin),
 		); err != nil {
 			return fmt.Errorf("db: upsert episode %s: %w", ep.ID, err)
 		}
@@ -199,6 +208,78 @@ func (d *DB) DeleteMediaItem(id string) (bool, error) {
 	n, err := res.RowsAffected()
 	if err != nil {
 		return false, fmt.Errorf("db: delete media item rows: %w", err)
+	}
+	return n > 0, nil
+}
+
+// GetMediaItem returns a single item with its episodes attached.
+func (d *DB) GetMediaItem(id string) (*MediaItem, error) {
+	row := d.SQL.QueryRow(
+		`SELECT id, COALESCE(storage_id, ''), library_type, title, original_title, year,
+		        COALESCE(overview, ''), poster_key, backdrop_key, COALESCE(genres_json, ''),
+		        rating, storage_key, created_at
+		 FROM media_items WHERE id = ?`, id,
+	)
+	item, err := scanMediaItem(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	rows, err := d.SQL.Query(
+		`SELECT id, media_item_id, season_number, episode_number, COALESCE(title, ''),
+		        COALESCE(overview, ''), storage_key, COALESCE(subtitles_json, ''), duration_sec,
+		        air_date, still_url, runtime_min
+		 FROM episodes WHERE media_item_id = ?
+		 ORDER BY season_number ASC, episode_number ASC, id ASC`, id,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("db: list item episodes: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		ep, _, scanErr := scanEpisodeRow(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		item.Episodes = append(item.Episodes, ep)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return &item, nil
+}
+
+// GetEpisode returns a single episode plus the id of its parent media item.
+func (d *DB) GetEpisode(id string) (*Episode, string, error) {
+	row := d.SQL.QueryRow(
+		`SELECT id, media_item_id, season_number, episode_number, COALESCE(title, ''),
+		        COALESCE(overview, ''), storage_key, COALESCE(subtitles_json, ''), duration_sec,
+		        air_date, still_url, runtime_min
+		 FROM episodes WHERE id = ?`, id,
+	)
+	ep, mediaID, err := scanEpisodeRow(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, "", ErrNotFound
+	}
+	if err != nil {
+		return nil, "", fmt.Errorf("db: scan episode: %w", err)
+	}
+	return &ep, mediaID, nil
+}
+
+// DeleteEpisode removes a single episode and reports whether it existed.
+func (d *DB) DeleteEpisode(id string) (bool, error) {
+	res, err := d.SQL.Exec(`DELETE FROM episodes WHERE id = ?`, id)
+	if err != nil {
+		return false, fmt.Errorf("db: delete episode: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("db: delete episode rows: %w", err)
 	}
 	return n > 0, nil
 }
@@ -235,7 +316,8 @@ func (d *DB) ListMediaItems() ([]MediaItem, error) {
 
 	epRows, err := d.SQL.Query(
 		`SELECT id, media_item_id, season_number, episode_number, COALESCE(title, ''),
-		        storage_key, COALESCE(subtitles_json, ''), duration_sec
+		        COALESCE(overview, ''), storage_key, COALESCE(subtitles_json, ''), duration_sec,
+		        air_date, still_url, runtime_min
 		 FROM episodes
 		 ORDER BY season_number ASC, episode_number ASC, id ASC`,
 	)
@@ -245,23 +327,10 @@ func (d *DB) ListMediaItems() ([]MediaItem, error) {
 	defer epRows.Close()
 
 	for epRows.Next() {
-		var (
-			ep       Episode
-			mediaID  string
-			subsJSON string
-			duration sql.NullInt64
-		)
-		if err := epRows.Scan(
-			&ep.ID, &mediaID, &ep.SeasonNumber, &ep.EpisodeNumber, &ep.Title,
-			&ep.StorageKey, &subsJSON, &duration,
-		); err != nil {
-			return nil, fmt.Errorf("db: scan episode: %w", err)
+		ep, mediaID, scanErr := scanEpisodeRow(epRows)
+		if scanErr != nil {
+			return nil, fmt.Errorf("db: scan episode: %w", scanErr)
 		}
-		if duration.Valid {
-			v := int(duration.Int64)
-			ep.DurationSec = &v
-		}
-		ep.Subtitles = unmarshalSubtitles(subsJSON)
 		if pos, ok := index[mediaID]; ok {
 			items[pos].Episodes = append(items[pos].Episodes, ep)
 		}
@@ -323,6 +392,44 @@ func scanMediaItem(row rowScanner) (MediaItem, error) {
 	item.Subtitles = []Subtitle{}
 	item.Episodes = []Episode{}
 	return item, nil
+}
+
+// scanEpisodeRow decodes an episode row and its parent media item id.
+func scanEpisodeRow(row rowScanner) (Episode, string, error) {
+	var (
+		ep       Episode
+		mediaID  string
+		subsJSON string
+		duration sql.NullInt64
+		airDate  sql.NullString
+		stillURL sql.NullString
+		runtime  sql.NullInt64
+	)
+	if err := row.Scan(
+		&ep.ID, &mediaID, &ep.SeasonNumber, &ep.EpisodeNumber, &ep.Title,
+		&ep.Overview, &ep.StorageKey, &subsJSON, &duration,
+		&airDate, &stillURL, &runtime,
+	); err != nil {
+		return Episode{}, "", err
+	}
+	if duration.Valid {
+		v := int(duration.Int64)
+		ep.DurationSec = &v
+	}
+	if airDate.Valid {
+		v := airDate.String
+		ep.AirDate = &v
+	}
+	if stillURL.Valid {
+		v := stillURL.String
+		ep.StillURL = &v
+	}
+	if runtime.Valid {
+		v := int(runtime.Int64)
+		ep.RuntimeMin = &v
+	}
+	ep.Subtitles = unmarshalSubtitles(subsJSON)
+	return ep, mediaID, nil
 }
 
 func marshalSubtitles[T any](value []T) (string, error) {

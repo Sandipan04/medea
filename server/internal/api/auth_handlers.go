@@ -18,10 +18,21 @@ type userResponse struct {
 	Username  string `json:"username"`
 	Role      string `json:"role"`
 	CreatedAt string `json:"createdAt,omitempty"`
+	// RestrictStorages reports whether a non-admin account is scoped to a
+	// subset of storage nodes. StorageIDs is the allow-list, omitted for
+	// admins and unrestricted users.
+	RestrictStorages bool     `json:"restrictStorages"`
+	StorageIDs       []string `json:"storageIds,omitempty"`
 }
 
 func toUserResponse(u db.User) userResponse {
-	return userResponse{ID: u.ID, Username: u.Username, Role: u.Role, CreatedAt: u.CreatedAt}
+	return userResponse{
+		ID:               u.ID,
+		Username:         u.Username,
+		Role:             u.Role,
+		CreatedAt:        u.CreatedAt,
+		RestrictStorages: u.RestrictStorages,
+	}
 }
 
 func validateCredentials(c credentials) string {

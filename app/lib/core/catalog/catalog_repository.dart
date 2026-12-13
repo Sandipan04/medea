@@ -77,6 +77,19 @@ class CatalogRepository {
       profileId!.isNotEmpty &&
       deviceId.isNotEmpty;
 
+  /// Name of the local progress cache file.
+  ///
+  /// When a client profile is active the cache is isolated per profile as
+  /// `progress_<profileId>.json`; otherwise the legacy `progress_local.json` is
+  /// used so local-only and pre-profile installs keep working.
+  String get _localProgressFileName {
+    final id = profileId;
+    if (id == null || id.isEmpty) {
+      return 'progress_local.json';
+    }
+    return 'progress_$id.json';
+  }
+
   Future<Directory> _directory() async {
     final injected = cacheDirectory;
     if (injected != null) {
@@ -218,7 +231,7 @@ class CatalogRepository {
   /// data survives offline. Remote behaviour depends on the active mode.
   Future<void> saveProgress(ProgressStore store) async {
     final encoded = jsonEncode(store.toJson());
-    await _writeCache('progress_local.json', encoded);
+    await _writeCache(_localProgressFileName, encoded);
 
     final client = s3;
     if (client == null) {
@@ -288,7 +301,7 @@ class CatalogRepository {
       final merged = mergeProgressStores(<ProgressStore>[...remote, local]);
 
       final encoded = jsonEncode(merged.toJson());
-      await _writeCache('progress_local.json', encoded);
+      await _writeCache(_localProgressFileName, encoded);
       await _pushDeviceProgress(client, merged);
       return merged;
     } on S3Exception {
@@ -335,9 +348,17 @@ class CatalogRepository {
   }
 
   Future<ProgressStore> _readLocalProgressCache() async {
-    final local = await _readFileProgress('progress_local.json');
-    if (local != null) {
-      return local;
+    final scoped = await _readFileProgress(_localProgressFileName);
+    if (scoped != null) {
+      return scoped;
+    }
+    final id = profileId;
+    if (id != null && id.isNotEmpty) {
+      // Migrate the pre-profile cache into the first profile that loads.
+      final legacyLocal = await _readFileProgress('progress_local.json');
+      if (legacyLocal != null) {
+        return legacyLocal;
+      }
     }
     // A brand-new install may have a legacy cache but no per-device cache yet.
     final legacy = await _readFileProgress('progress.json');
@@ -426,6 +447,35 @@ class CatalogRepository {
       throw const FormatException('profiles.json is not a JSON object');
     }
     return ProfileStore.fromJson(Map<String, dynamic>.from(decoded));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Client profiles (client-side only)
+  // ---------------------------------------------------------------------------
+
+  /// Loads the locally persisted [ClientProfileStore].
+  Future<ClientProfileStore> loadClientProfiles() async {
+    final file = await _cacheFile('client_profiles.json');
+    if (!await file.exists()) {
+      return ClientProfileStore.empty();
+    }
+    try {
+      final decoded = jsonDecode(await file.readAsString());
+      if (decoded is! Map) {
+        return ClientProfileStore.empty();
+      }
+      return ClientProfileStore.fromJson(Map<String, dynamic>.from(decoded));
+    } on FormatException {
+      return ClientProfileStore.empty();
+    }
+  }
+
+  /// Persists [store] to the local `client_profiles.json` cache.
+  Future<void> saveClientProfiles(ClientProfileStore store) async {
+    final stamped = store.copyWith(
+      updatedAt: DateTime.now().toUtc().toIso8601String(),
+    );
+    await _writeCache('client_profiles.json', jsonEncode(stamped.toJson()));
   }
 
   // ---------------------------------------------------------------------------

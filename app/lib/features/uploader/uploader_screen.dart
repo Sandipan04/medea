@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:http/http.dart' as http;
@@ -12,6 +13,9 @@ import '../../core/metadata/anilist_client.dart';
 import '../../core/metadata/metadata_models.dart';
 import '../../core/metadata/tmdb_client.dart';
 import '../../core/s3/s3_client.dart';
+import '../../core/server/medea_server_client.dart';
+import '../../core/sources/source_models.dart';
+import '../../core/sources/source_registry.dart';
 import '../../core/sources/storage_usage.dart';
 import 'upload_paths.dart';
 
@@ -35,21 +39,255 @@ class _PendingSubtitle {
   final String label;
 }
 
+/// One selectable upload target: either a raw S3 bucket or an admin-managed
+/// Medea server (whose actual storage node is chosen separately).
+class _UploadDestination {
+  _UploadDestination.rawS3(RawS3Source source)
+    : rawSource = source,
+      serverSource = null;
+
+  _UploadDestination.server(MedeaServerSource source)
+    : rawSource = null,
+      serverSource = source;
+
+  /// Fallback used when only a legacy [S3Client] is supplied (widget tests).
+  _UploadDestination.legacy()
+    : rawSource = null,
+      serverSource = null;
+
+  final RawS3Source? rawSource;
+  final MedeaServerSource? serverSource;
+
+  bool get isServer => serverSource != null;
+
+  bool get isLegacy => rawSource == null && serverSource == null;
+
+  String get id => serverSource?.id ?? rawSource?.id ?? 'legacy';
+
+  String get label {
+    final server = serverSource;
+    if (server != null) {
+      return server.label;
+    }
+    final raw = rawSource;
+    if (raw != null) {
+      return raw.label;
+    }
+    return 'S3 Bucket';
+  }
+
+  String get subtitle {
+    final server = serverSource;
+    if (server != null) {
+      return 'Medea server • ${server.serverUrl}';
+    }
+    final raw = rawSource;
+    if (raw != null) {
+      return 'Raw S3 • ${raw.subtitle}';
+    }
+    return 'Raw S3 bucket';
+  }
+}
+
+/// The concrete uploader used for the selected destination. It hides whether
+/// bytes are signed on-device (raw S3) or pushed through a presigned URL minted
+/// by the server, and where the catalog upsert is persisted.
+abstract class _UploadTarget {
+  /// Throws [StorageQuotaExceededException] when [incomingBytes] would overflow
+  /// the target's configured quota.
+  Future<void> ensureCapacity(int incomingBytes);
+
+  Future<void> uploadFile(
+    String key,
+    File file, {
+    required String contentType,
+    void Function(int sentBytes, int totalBytes)? onProgress,
+  });
+
+  Future<void> uploadBytes(
+    String key,
+    Uint8List bytes, {
+    required String contentType,
+  });
+
+  /// Persists [item] (and, for raw S3, the whole [catalog]).
+  Future<void> persist(MediaItem item, MediaCatalog catalog);
+}
+
+class _RawS3UploadTarget implements _UploadTarget {
+  _RawS3UploadTarget({
+    required this.client,
+    required this.repository,
+    this.maxStorageBytes,
+  });
+
+  final S3Client client;
+  final CatalogRepository repository;
+  final int? maxStorageBytes;
+
+  @override
+  Future<void> ensureCapacity(int incomingBytes) async {
+    final max = maxStorageBytes;
+    if (max == null || max <= 0) {
+      return;
+    }
+    try {
+      final used = await client.totalObjectBytes('');
+      ensureStorageCapacity(
+        label: 'this bucket',
+        usedBytes: used,
+        incomingBytes: incomingBytes,
+        maxStorageBytes: max,
+      );
+    } on StorageQuotaExceededException {
+      rethrow;
+    } catch (_) {
+      // A transient listing failure must not block an otherwise valid upload.
+    }
+  }
+
+  @override
+  Future<void> uploadFile(
+    String key,
+    File file, {
+    required String contentType,
+    void Function(int sentBytes, int totalBytes)? onProgress,
+  }) {
+    return client.uploadFileMultipart(
+      key,
+      file,
+      contentType: contentType,
+      onProgress: onProgress,
+    );
+  }
+
+  @override
+  Future<void> uploadBytes(
+    String key,
+    Uint8List bytes, {
+    required String contentType,
+  }) {
+    return client.putObject(key, bytes, contentType: contentType);
+  }
+
+  @override
+  Future<void> persist(MediaItem item, MediaCatalog catalog) {
+    return repository.saveCatalog(catalog);
+  }
+}
+
+class _ServerUploadTarget implements _UploadTarget {
+  _ServerUploadTarget({
+    required this.client,
+    required this.storageId,
+    this.maxStorageBytes,
+    required this.httpClient,
+  });
+
+  final MedeaServerClient client;
+  final String storageId;
+  final int? maxStorageBytes;
+  final http.Client httpClient;
+
+  @override
+  Future<void> ensureCapacity(int incomingBytes) async {
+    final max = maxStorageBytes;
+    if (max == null || max <= 0) {
+      return;
+    }
+    try {
+      final stats = await client.fetchStorageStats();
+      var used = 0;
+      for (final stat in stats) {
+        if (stat.storageId == storageId) {
+          used = stat.usedBytes;
+          break;
+        }
+      }
+      ensureStorageCapacity(
+        label: 'this server storage',
+        usedBytes: used,
+        incomingBytes: incomingBytes,
+        maxStorageBytes: max,
+      );
+    } on StorageQuotaExceededException {
+      rethrow;
+    } catch (_) {
+      // Server-side quota enforcement remains authoritative.
+    }
+  }
+
+  @override
+  Future<void> uploadFile(
+    String key,
+    File file, {
+    required String contentType,
+    void Function(int sentBytes, int totalBytes)? onProgress,
+  }) async {
+    final presigned = await client.presignUpload(
+      storageId: storageId,
+      key: key,
+      contentType: contentType,
+    );
+    await client.uploadFileToPresignedUrl(
+      presigned.url,
+      file,
+      contentType: contentType,
+      headers: presigned.headers,
+      onProgress: onProgress,
+    );
+  }
+
+  @override
+  Future<void> uploadBytes(
+    String key,
+    Uint8List bytes, {
+    required String contentType,
+  }) async {
+    final presigned = await client.presignUpload(
+      storageId: storageId,
+      key: key,
+      contentType: contentType,
+    );
+    final response = await httpClient.put(
+      presigned.url,
+      headers: <String, String>{
+        'content-type': contentType,
+        ...presigned.headers,
+      },
+      body: bytes,
+    );
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw MedeaServerException(
+        'Upload to presigned URL failed (HTTP ${response.statusCode})',
+        statusCode: response.statusCode,
+      );
+    }
+  }
+
+  @override
+  Future<void> persist(MediaItem item, MediaCatalog catalog) {
+    return client.saveCatalogItem(item);
+  }
+}
+
 /// Desktop-focused upload workflow: pick metadata, pick files, upload.
 class UploaderScreen extends StatefulWidget {
   const UploaderScreen({
     super.key,
-    required this.s3,
+    this.s3,
     required this.repository,
     this.tmdbReadToken,
     this.httpClient,
     this.maxStorageBytes,
+    this.runtime,
+    this.onOpenServerAdmin,
   });
 
-  /// S3 client used for object uploads.
-  final S3Client s3;
+  /// Legacy single S3 client used when no [runtime] is supplied (widget tests).
+  final S3Client? s3;
 
-  /// Catalog repository used to persist metadata.
+  /// Catalog repository used to persist metadata for raw-S3 destinations.
   final CatalogRepository repository;
 
   /// Optional TMDB read token; search is disabled when absent.
@@ -58,9 +296,16 @@ class UploaderScreen extends StatefulWidget {
   /// Optional HTTP client for artwork downloads (injectable for tests).
   final http.Client? httpClient;
 
-  /// Optional per-endpoint quota in bytes. When set, an upload that would
-  /// exceed it is blocked with a clear error before any bytes are sent.
+  /// Optional per-endpoint quota in bytes for the legacy single bucket.
   final int? maxStorageBytes;
+
+  /// The live registry of sources. When provided, the screen lists every
+  /// writable target (raw S3 buckets and admin-managed servers).
+  final SourceRuntime? runtime;
+
+  /// Opens the host's Server Admin screen for [source] (wired in `main.dart`
+  /// to avoid a cross-feature import).
+  final Future<void> Function(MedeaServerSource source)? onOpenServerAdmin;
 
   @override
   State<UploaderScreen> createState() => _UploaderScreenState();
@@ -115,13 +360,190 @@ class _UploaderScreenState extends State<UploaderScreen> {
   String? _error;
   String? _success;
 
+  // Destination selection.
+  List<_UploadDestination> _destinations = const <_UploadDestination>[];
+  int _selectedDestination = 0;
+  List<ServerStorageNode>? _storageNodes;
+  bool _loadingStorageNodes = false;
+  String? _storageNodesError;
+  String? _selectedStorageId;
+
   @override
   void initState() {
     super.initState();
     _tmdb = TmdbClient(readToken: widget.tmdbReadToken ?? '');
     _anilist = AniListClient();
     _imageClient = widget.httpClient ?? http.Client();
+    _destinations = _buildDestinations();
     unawaited(_loadCatalog());
+    if (_currentDestination?.isServer ?? false) {
+      unawaited(_loadServerStorages());
+    }
+  }
+
+  /// Builds the ordered list of writable upload targets.
+  List<_UploadDestination> _buildDestinations() {
+    final runtime = widget.runtime;
+    final list = <_UploadDestination>[];
+    if (runtime != null) {
+      for (final raw in runtime.rawS3Sources) {
+        list.add(_UploadDestination.rawS3(raw));
+      }
+      for (final server in runtime.serverSources) {
+        if (server.isAdmin) {
+          list.add(_UploadDestination.server(server));
+        }
+      }
+    } else if (widget.s3 != null) {
+      list.add(_UploadDestination.legacy());
+    }
+    return list;
+  }
+
+  _UploadDestination? get _currentDestination {
+    if (_destinations.isEmpty) {
+      return null;
+    }
+    final index = _selectedDestination.clamp(0, _destinations.length - 1);
+    return _destinations[index];
+  }
+
+  void _selectDestination(int index) {
+    if (index == _selectedDestination || index < 0 || index >= _destinations.length) {
+      return;
+    }
+    setState(() {
+      _selectedDestination = index;
+      _storageNodes = null;
+      _selectedStorageId = null;
+      _storageNodesError = null;
+      _selectedSeriesId = null;
+      _catalog = null;
+    });
+    final dest = _currentDestination;
+    if (dest != null && dest.isServer) {
+      unawaited(_loadServerStorages());
+    }
+    unawaited(_loadCatalog());
+  }
+
+  Future<void> _loadServerStorages() async {
+    final dest = _currentDestination;
+    if (dest == null || !dest.isServer) {
+      return;
+    }
+    final client = widget.runtime?.serverFor(dest.serverSource!.id);
+    if (client == null) {
+      return;
+    }
+    setState(() {
+      _loadingStorageNodes = true;
+      _storageNodesError = null;
+    });
+    try {
+      final nodes = await client.listStorages();
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _storageNodes = nodes;
+        _loadingStorageNodes = false;
+        if (nodes.length == 1) {
+          _selectedStorageId = nodes.first.id;
+        } else if (_selectedStorageId != null &&
+            !nodes.any((node) => node.id == _selectedStorageId)) {
+          _selectedStorageId = null;
+        }
+      });
+    } catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _loadingStorageNodes = false;
+        _storageNodesError = _describe(error);
+      });
+    }
+  }
+
+  Future<void> _openServerAdmin() async {
+    final dest = _currentDestination;
+    if (dest == null || !dest.isServer) {
+      return;
+    }
+    final open = widget.onOpenServerAdmin;
+    if (open == null) {
+      return;
+    }
+    await Future<void>.value(open(dest.serverSource!));
+    if (!mounted) {
+      return;
+    }
+    await _loadServerStorages();
+  }
+
+  /// Resolves the concrete upload target for the current selection, or `null`
+  /// when the selection is incomplete (no destination / no storage node).
+  _UploadTarget? _buildTarget() {
+    final dest = _currentDestination;
+    if (dest == null) {
+      return null;
+    }
+    if (dest.isServer) {
+      final storageId = _selectedStorageId;
+      if (storageId == null) {
+        return null;
+      }
+      final client = widget.runtime?.serverFor(dest.serverSource!.id);
+      if (client == null) {
+        return null;
+      }
+      int? max;
+      final nodes = _storageNodes;
+      if (nodes != null) {
+        for (final node in nodes) {
+          if (node.id == storageId) {
+            max = node.maxStorageBytes;
+            break;
+          }
+        }
+      }
+      return _ServerUploadTarget(
+        client: client,
+        storageId: storageId,
+        maxStorageBytes: max,
+        httpClient: _imageClient,
+      );
+    }
+    final client =
+        widget.runtime != null
+            ? widget.runtime!.s3For(dest.rawSource?.id)
+            : widget.s3;
+    if (client == null) {
+      return null;
+    }
+    final max =
+        dest.rawSource?.maxStorageBytes ?? widget.maxStorageBytes;
+    return _RawS3UploadTarget(
+      client: client,
+      repository: widget.repository,
+      maxStorageBytes: max,
+    );
+  }
+
+  String _destinationError() {
+    final dest = _currentDestination;
+    if (dest == null) {
+      return 'No upload destination is configured. Add a source in Settings.';
+    }
+    if (dest.isServer && _selectedStorageId == null) {
+      if (_storageNodes != null && _storageNodes!.isEmpty) {
+        return 'This server has no storage node yet. Open Server Admin to add '
+            'one before uploading.';
+      }
+      return 'Select a storage node for this server.';
+    }
+    return 'The upload destination is not ready.';
   }
 
   @override
@@ -184,9 +606,19 @@ class _UploaderScreenState extends State<UploaderScreen> {
   // ---------------------------------------------------------------------------
 
   Future<void> _loadCatalog() async {
+    final dest = _currentDestination;
     setState(() => _loadingCatalog = true);
     try {
-      final catalog = await widget.repository.loadCatalog();
+      final MediaCatalog catalog;
+      if (dest != null && dest.isServer) {
+        final client = widget.runtime?.serverFor(dest.serverSource!.id);
+        if (client == null) {
+          throw StateError('Not connected to the selected server.');
+        }
+        catalog = await client.fetchCatalog(sourceId: dest.serverSource!.id);
+      } else {
+        catalog = await widget.repository.loadCatalog();
+      }
       if (!mounted) {
         return;
       }
@@ -473,24 +905,18 @@ class _UploaderScreenState extends State<UploaderScreen> {
     final episodeNumber = _parseInt(_episodeController.text, fallback: 1);
     final videoLength = await videoFile.length();
 
-    final maxBytes = widget.maxStorageBytes;
-    if (maxBytes != null && maxBytes > 0) {
-      try {
-        final used = await widget.s3.totalObjectBytes('');
-        ensureStorageCapacity(
-          label: 'this bucket',
-          usedBytes: used,
-          incomingBytes: videoLength,
-          maxStorageBytes: maxBytes,
-        );
-      } on StorageQuotaExceededException catch (error) {
-        if (mounted) {
-          setState(() => _error = error.message);
-        }
-        return;
-      } catch (_) {
-        // A transient listing failure must not block an otherwise valid upload.
+    final target = _buildTarget();
+    if (target == null) {
+      setState(() => _error = _destinationError());
+      return;
+    }
+    try {
+      await target.ensureCapacity(videoLength);
+    } on StorageQuotaExceededException catch (error) {
+      if (mounted) {
+        setState(() => _error = error.message);
       }
+      return;
     }
 
     setState(() {
@@ -539,7 +965,7 @@ class _UploaderScreenState extends State<UploaderScreen> {
           season,
           videoName,
         );
-        await widget.s3.uploadFileMultipart(
+        await target.uploadFile(
           videoKey,
           videoFile,
           contentType: videoContentType,
@@ -549,6 +975,7 @@ class _UploaderScreenState extends State<UploaderScreen> {
         _setStage('Uploading subtitles…');
         subtitles.addAll(
           await _uploadSubtitles(
+            target: target,
             builder: (pending) => episodeSubtitleKey(
               series.libraryId,
               seriesId,
@@ -595,6 +1022,7 @@ class _UploaderScreenState extends State<UploaderScreen> {
             _posterUrlController.text.trim(),
             folder,
             true,
+            target,
           );
         }
         if (_backdropUrlController.text.trim().isNotEmpty) {
@@ -603,6 +1031,7 @@ class _UploaderScreenState extends State<UploaderScreen> {
             _backdropUrlController.text.trim(),
             folder,
             false,
+            target,
           );
         }
 
@@ -610,7 +1039,7 @@ class _UploaderScreenState extends State<UploaderScreen> {
         final effectiveVideoKey = _isMovie
             ? movieVideoKey(id, videoName)
             : episodeVideoKey(_libraryId, id, season, videoName);
-        await widget.s3.uploadFileMultipart(
+        await target.uploadFile(
           effectiveVideoKey,
           videoFile,
           contentType: videoContentType,
@@ -620,6 +1049,7 @@ class _UploaderScreenState extends State<UploaderScreen> {
         _setStage('Uploading subtitles…');
         subtitles.addAll(
           await _uploadSubtitles(
+            target: target,
             builder: (pending) => _isMovie
                 ? movieSubtitleKey(id, pending.lang, pending.fileName)
                 : episodeSubtitleKey(
@@ -687,7 +1117,7 @@ class _UploaderScreenState extends State<UploaderScreen> {
 
       _setStage('Updating catalog…');
       final nextCatalog = catalog.copyWith(items: items);
-      await widget.repository.saveCatalog(nextCatalog);
+      await target.persist(updatedItem, nextCatalog);
 
       if (!mounted) {
         return;
@@ -736,7 +1166,12 @@ class _UploaderScreenState extends State<UploaderScreen> {
     setState(() => _stage = stage);
   }
 
-  Future<String?> _uploadImage(String url, String folder, bool isPoster) async {
+  Future<String?> _uploadImage(
+    String url,
+    String folder,
+    bool isPoster,
+    _UploadTarget target,
+  ) async {
     final uri = Uri.tryParse(url);
     if (uri == null || !uri.hasScheme) {
       throw FormatException('Invalid image URL: $url');
@@ -751,18 +1186,19 @@ class _UploaderScreenState extends State<UploaderScreen> {
     final ext = inferImageExtension(uri, bytes);
     final name = isPoster ? 'poster' : 'backdrop';
     final key = '$folder/$name.$ext';
-    await widget.s3.putObject(key, bytes, contentType: imageContentType(ext));
+    await target.uploadBytes(key, bytes, contentType: imageContentType(ext));
     return key;
   }
 
   Future<List<SubtitleTrack>> _uploadSubtitles({
+    required _UploadTarget target,
     required String Function(_PendingSubtitle pending) builder,
   }) async {
     final tracks = <SubtitleTrack>[];
     for (final pending in _subtitles) {
       final key = builder(pending);
       final bytes = await File(pending.path).readAsBytes();
-      await widget.s3.putObject(
+      await target.uploadBytes(
         key,
         bytes,
         contentType: 'text/plain; charset=utf-8',
@@ -845,6 +1281,8 @@ class _UploaderScreenState extends State<UploaderScreen> {
                   _banner(colors, _error!, success: false),
                   const SizedBox(height: 12),
                 ],
+                _buildDestinationCard(colors, busy),
+                const SizedBox(height: 16),
                 _buildLibraryCard(colors, busy),
                 const SizedBox(height: 16),
                 _buildSearchCard(colors, busy),
@@ -917,6 +1355,134 @@ class _UploaderScreenState extends State<UploaderScreen> {
         ),
       ),
     );
+  }
+
+  Widget _buildDestinationCard(ColorScheme colors, bool busy) {
+    final destinations = _destinations;
+    if (destinations.isEmpty) {
+      return _card(
+        title: 'Destination Source',
+        children: <Widget>[
+          Text(
+            'No upload destination is configured. Add a raw S3 bucket or a '
+            'Medea server (as admin) in Settings, then return here.',
+            style: TextStyle(fontSize: 13, color: colors.onSurfaceVariant),
+          ),
+        ],
+      );
+    }
+
+    final current = _currentDestination;
+    final children = <Widget>[
+      DropdownButtonFormField<int>(
+        initialValue:
+            _selectedDestination.clamp(0, destinations.length - 1),
+        isExpanded: true,
+        decoration: const InputDecoration(
+          labelText: 'Destination Source',
+          border: OutlineInputBorder(),
+        ),
+        items: <DropdownMenuItem<int>>[
+          for (var i = 0; i < destinations.length; i += 1)
+            DropdownMenuItem<int>(
+              value: i,
+              child: Text(
+                '${destinations[i].label} — ${destinations[i].subtitle}',
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+        ],
+        onChanged: busy
+            ? null
+            : (value) {
+                if (value != null) {
+                  _selectDestination(value);
+                }
+              },
+      ),
+    ];
+
+    if (current != null && current.isServer) {
+      children.add(const SizedBox(height: 12));
+      children.addAll(_buildStorageNodeSelectors(colors, busy));
+    }
+
+    return _card(title: 'Destination Source', children: children);
+  }
+
+  List<Widget> _buildStorageNodeSelectors(ColorScheme colors, bool busy) {
+    if (_loadingStorageNodes) {
+      return <Widget>[
+        const LinearProgressIndicator(minHeight: 2),
+        const SizedBox(height: 8),
+        Text(
+          'Loading storage nodes…',
+          style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
+        ),
+      ];
+    }
+    final error = _storageNodesError;
+    if (error != null) {
+      return <Widget>[
+        Text(
+          'Could not load storage nodes.\n$error',
+          style: TextStyle(fontSize: 12, color: colors.error),
+        ),
+        const SizedBox(height: 8),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: OutlinedButton.icon(
+            onPressed: busy ? null : _loadServerStorages,
+            icon: const Icon(Icons.refresh, size: 18),
+            label: const Text('Retry'),
+          ),
+        ),
+      ];
+    }
+    final nodes = _storageNodes;
+    if (nodes == null) {
+      return const <Widget>[];
+    }
+    if (nodes.isEmpty) {
+      return <Widget>[
+        Text(
+          'This server has no storage node yet.',
+          style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
+        ),
+        const SizedBox(height: 8),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: FilledButton.icon(
+            onPressed: busy ? null : _openServerAdmin,
+            icon: const Icon(Icons.dns_outlined, size: 18),
+            label: const Text('Open Server Admin → Add Storage Node'),
+          ),
+        ),
+      ];
+    }
+    return <Widget>[
+      DropdownButtonFormField<String>(
+        initialValue: _selectedStorageId,
+        isExpanded: true,
+        decoration: const InputDecoration(
+          labelText: 'Storage Node',
+          border: OutlineInputBorder(),
+        ),
+        items: <DropdownMenuItem<String>>[
+          for (final node in nodes)
+            DropdownMenuItem<String>(
+              value: node.id,
+              child: Text(
+                node.name.isEmpty ? node.bucket : node.name,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+        ],
+        onChanged: busy
+            ? null
+            : (value) => setState(() => _selectedStorageId = value),
+      ),
+    ];
   }
 
   Widget _buildLibraryCard(ColorScheme colors, bool busy) {

@@ -26,6 +26,7 @@ class AppPreferences {
     required this.deviceId,
     this.localDirectories = const <String>[],
     this.activeProfileId,
+    this.activeClientProfileId,
     this.accent = MedeaAccent.crimson,
   });
 
@@ -38,6 +39,10 @@ class AppPreferences {
   /// Currently active user profile id, or `null` when running local-only.
   final String? activeProfileId;
 
+  /// Currently active client-side profile id (see `ClientProfile`), or `null`
+  /// when no client profile is selected.
+  final String? activeClientProfileId;
+
   /// Selected accent preset for the dark UI.
   final MedeaAccent accent;
 
@@ -48,6 +53,7 @@ class AppPreferences {
     String? deviceId,
     List<String>? localDirectories,
     Object? activeProfileId = _unset,
+    Object? activeClientProfileId = _unset,
     MedeaAccent? accent,
   }) {
     return AppPreferences(
@@ -56,6 +62,9 @@ class AppPreferences {
       activeProfileId: identical(activeProfileId, _unset)
           ? this.activeProfileId
           : activeProfileId as String?,
+      activeClientProfileId: identical(activeClientProfileId, _unset)
+          ? this.activeClientProfileId
+          : activeClientProfileId as String?,
       accent: accent ?? this.accent,
     );
   }
@@ -65,6 +74,7 @@ class AppPreferences {
       'deviceId': deviceId,
       'localDirectories': localDirectories,
       'activeProfileId': activeProfileId,
+      'activeClientProfileId': activeClientProfileId,
       'accent': accent.name,
     };
   }
@@ -78,6 +88,7 @@ class AppPreferences {
             .toList(growable: false)
         : const <String>[];
     final rawProfile = json['activeProfileId']?.toString();
+    final rawClientProfile = json['activeClientProfileId']?.toString();
     final rawAccent = json['accent']?.toString();
     final accent = MedeaAccent.values.firstWhere(
       (value) => value.name == rawAccent,
@@ -89,6 +100,10 @@ class AppPreferences {
       activeProfileId: (rawProfile == null || rawProfile.isEmpty)
           ? null
           : rawProfile,
+      activeClientProfileId:
+          (rawClientProfile == null || rawClientProfile.isEmpty)
+              ? null
+              : rawClientProfile,
       accent: accent,
     );
   }

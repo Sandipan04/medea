@@ -74,10 +74,102 @@ class ServerStorageStat {
 
 /// Result of a presigned upload request.
 class PresignedUpload {
-  const PresignedUpload({required this.url, required this.method});
+  const PresignedUpload({
+    required this.url,
+    required this.method,
+    this.headers = const <String, String>{},
+  });
 
   final Uri url;
   final String method;
+
+  /// Extra headers the client must send with the upload. Azure Blob, for
+  /// example, requires `x-ms-blob-type: BlockBlob` on a `PUT`.
+  final Map<String, String> headers;
+}
+
+/// A storage node registered on the server, as returned by
+/// `GET /api/admin/storages` (the secret key is never returned).
+class ServerStorageNode {
+  const ServerStorageNode({
+    required this.id,
+    required this.name,
+    this.type = 's3',
+    this.endpoint = '',
+    this.bucket = '',
+    this.region = 'garage',
+    this.accessKey = '',
+    this.pathStyle = true,
+    this.maxStorageBytes,
+    this.createdAt,
+  });
+
+  final String id;
+  final String name;
+  final String type;
+  final String endpoint;
+  final String bucket;
+  final String region;
+  final String accessKey;
+  final bool pathStyle;
+  final int? maxStorageBytes;
+  final String? createdAt;
+
+  factory ServerStorageNode.fromJson(Map<String, dynamic> json) {
+    final max = _asInt(json['maxStorageBytes']);
+    return ServerStorageNode(
+      id: json['id']?.toString() ?? '',
+      name: json['name']?.toString() ?? '',
+      type: json['type']?.toString() ?? 's3',
+      endpoint: json['endpoint']?.toString() ?? '',
+      bucket: json['bucket']?.toString() ?? '',
+      region: json['region']?.toString() ?? 'garage',
+      accessKey: json['accessKey']?.toString() ?? '',
+      pathStyle: json['pathStyle'] != false,
+      maxStorageBytes: (max == null || max <= 0) ? null : max,
+      createdAt: json['createdAt']?.toString(),
+    );
+  }
+}
+
+/// An account registered on the server, as returned by
+/// `GET /api/admin/users`.
+class ServerUser {
+  const ServerUser({
+    required this.id,
+    required this.username,
+    required this.role,
+    this.createdAt,
+    this.restrictStorages = false,
+    this.storageIds = const <String>[],
+  });
+
+  final String id;
+  final String username;
+  final String role;
+  final String? createdAt;
+
+  /// Whether this account is limited to [storageIds] rather than every storage
+  /// node. Only meaningful for non-admin users.
+  final bool restrictStorages;
+
+  /// Storage node ids this account may reach when [restrictStorages] is true.
+  final List<String> storageIds;
+
+  /// Whether this account has admin privileges.
+  bool get isAdmin => role == 'admin';
+
+  factory ServerUser.fromJson(Map<String, dynamic> json) => ServerUser(
+    id: json['id']?.toString() ?? '',
+    username: json['username']?.toString() ?? '',
+    role: json['role']?.toString() ?? 'user',
+    createdAt: json['createdAt']?.toString(),
+    restrictStorages: json['restrictStorages'] == true,
+    storageIds: <String>[
+      for (final id in (json['storageIds'] as List?) ?? const <dynamic>[])
+        if (id != null) id.toString(),
+    ],
+  );
 }
 
 /// Thin client for the Medea Hub Server REST API.
@@ -366,32 +458,54 @@ class MedeaServerClient {
     if (url.isEmpty) {
       throw MedeaServerException('Presign response did not include a URL.');
     }
+    final headers = <String, String>{};
+    final rawHeaders = json['headers'];
+    if (rawHeaders is Map) {
+      rawHeaders.forEach((key, value) {
+        if (key != null && value != null) {
+          headers[key.toString()] = value.toString();
+        }
+      });
+    }
     return PresignedUpload(
       url: Uri.parse(url),
       method: json['method']?.toString() ?? 'PUT',
+      headers: headers,
     );
   }
 
   /// Streams [file] to a presigned [url] without buffering it in memory.
+  ///
+  /// [headers] carries any driver-mandated extras (for example Azure Blob's
+  /// `x-ms-blob-type: BlockBlob`) returned by [presignUpload].
   Future<void> uploadFileToPresignedUrl(
     Uri url,
     File file, {
     String contentType = 'application/octet-stream',
+    Map<String, String> headers = const <String, String>{},
     void Function(int sentBytes, int totalBytes)? onProgress,
   }) async {
     final total = await file.length();
     final request = http.StreamedRequest('PUT', url);
     request.headers['content-type'] = contentType;
+    request.headers.addAll(headers);
     request.contentLength = total;
     final reader = file.openRead();
     var sent = 0;
-    request.sink.addStream(
-      reader.map((chunk) {
-        sent += chunk.length;
-        onProgress?.call(sent, total);
-        return chunk;
-      }),
-    );
+    request.sink
+        .addStream(
+          reader.map((chunk) {
+            sent += chunk.length;
+            onProgress?.call(sent, total);
+            return chunk;
+          }),
+        )
+        .whenComplete(() {
+      // Finalizing the request does not close the sink, so the body stream
+      // would never end without this. `whenComplete` runs once `addStream`
+      // finishes, which is when closing the sink is permitted.
+      request.sink.close();
+    });
     final streamed = await _http.send(request).then((response) async {
       await response.stream.drain<void>();
       return response;
@@ -404,15 +518,210 @@ class MedeaServerClient {
     }
   }
 
-  /// Deletes a catalog item from the server (admin only).
-  Future<void> deleteCatalogItem(String itemId) async {
+  /// Deletes a catalog item from the server (admin only). When [deleteFiles] is
+  /// true the server also removes the item's objects from its storage node.
+  Future<void> deleteCatalogItem(String itemId, {bool deleteFiles = false}) async {
     final cfg = _requireConfig();
     final response = await _http.delete(
-      _uri(cfg.serverUrl, '/api/catalog/items/$itemId'),
+      _uri(
+        cfg.serverUrl,
+        '/api/catalog/items/$itemId',
+        queryParameters: deleteFiles
+            ? <String, String>{'deleteFiles': 'true'}
+            : null,
+      ),
       headers: _authHeaders(),
     );
     if (response.statusCode != 200 && response.statusCode != 204) {
       throw _errorFrom(response, 'Failed to delete catalog item');
+    }
+  }
+
+  /// Deletes a single episode (admin only). When [deleteFiles] is true the
+  /// server also removes the episode's file and sidecar subtitles/audio.
+  Future<void> deleteEpisode(String episodeId, {bool deleteFiles = false}) async {
+    final cfg = _requireConfig();
+    final response = await _http.delete(
+      _uri(
+        cfg.serverUrl,
+        '/api/catalog/episodes/$episodeId',
+        queryParameters: deleteFiles
+            ? <String, String>{'deleteFiles': 'true'}
+            : null,
+      ),
+      headers: _authHeaders(),
+    );
+    if (response.statusCode != 200 && response.statusCode != 204) {
+      throw _errorFrom(response, 'Failed to delete episode');
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Admin: storage nodes
+  // ---------------------------------------------------------------------------
+
+  /// Lists every storage node registered on the server.
+  Future<List<ServerStorageNode>> listStorages() async {
+    final response = await _getAuth('/api/admin/storages');
+    final json = _decodeObject(response);
+    final raw = json['storages'];
+    if (raw is! List) {
+      return const <ServerStorageNode>[];
+    }
+    return <ServerStorageNode>[
+      for (final element in raw)
+        if (element is Map)
+          ServerStorageNode.fromJson(Map<String, dynamic>.from(element)),
+    ];
+  }
+
+  /// Creates (or updates, when [id] is provided) a storage node.
+  Future<ServerStorageNode> createStorage({
+    String? id,
+    required String name,
+    required String endpoint,
+    String type = 's3',
+    String bucket = '',
+    String region = 'garage',
+    String accessKey = '',
+    String secretKey = '',
+    bool pathStyle = true,
+    int? maxStorageBytes,
+  }) async {
+    final cfg = _requireConfig();
+    final response = await _http.post(
+      _uri(cfg.serverUrl, '/api/admin/storages'),
+      headers: _authHeaders(json: true),
+      body: jsonEncode(<String, dynamic>{
+        if (id != null && id.isNotEmpty) 'id': id,
+        'name': name,
+        'type': type,
+        'endpoint': endpoint,
+        'bucket': bucket,
+        'region': region,
+        'accessKey': accessKey,
+        'secretKey': secretKey,
+        'pathStyle': pathStyle,
+        if (maxStorageBytes != null && maxStorageBytes > 0)
+          'maxStorageBytes': maxStorageBytes,
+      }),
+    );
+    if (response.statusCode != 200 && response.statusCode != 201) {
+      throw _errorFrom(response, 'Failed to save storage node');
+    }
+    final json = _decodeObject(response);
+    final storage = json['storage'];
+    if (storage is Map) {
+      return ServerStorageNode.fromJson(Map<String, dynamic>.from(storage));
+    }
+    return ServerStorageNode(
+      id: id ?? '',
+      name: name,
+      type: type,
+      endpoint: endpoint,
+      bucket: bucket,
+      region: region,
+      accessKey: accessKey,
+      pathStyle: pathStyle,
+      maxStorageBytes: maxStorageBytes,
+    );
+  }
+
+  /// Deletes the storage node with [storageId].
+  Future<void> deleteStorage(String storageId) async {
+    final cfg = _requireConfig();
+    final response = await _http.delete(
+      _uri(
+        cfg.serverUrl,
+        '/api/admin/storages',
+        queryParameters: <String, String>{'id': storageId},
+      ),
+      headers: _authHeaders(),
+    );
+    if (response.statusCode != 200 && response.statusCode != 204) {
+      throw _errorFrom(response, 'Failed to delete storage node');
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Admin: users
+  // ---------------------------------------------------------------------------
+
+  /// Lists every account registered on the server.
+  Future<List<ServerUser>> listUsers() async {
+    final response = await _getAuth('/api/admin/users');
+    final json = _decodeObject(response);
+    final raw = json['users'];
+    if (raw is! List) {
+      return const <ServerUser>[];
+    }
+    return <ServerUser>[
+      for (final element in raw)
+        if (element is Map)
+          ServerUser.fromJson(Map<String, dynamic>.from(element)),
+    ];
+  }
+
+  /// Creates a user account with the given [role] (`user` or `admin`).
+  Future<ServerUser> createUser({
+    required String username,
+    required String password,
+    String role = 'user',
+  }) async {
+    final cfg = _requireConfig();
+    final response = await _http.post(
+      _uri(cfg.serverUrl, '/api/admin/users'),
+      headers: _authHeaders(json: true),
+      body: jsonEncode(<String, dynamic>{
+        'username': username,
+        'password': password,
+        'role': role,
+      }),
+    );
+    if (response.statusCode != 200 && response.statusCode != 201) {
+      throw _errorFrom(response, 'Failed to create user');
+    }
+    return ServerUser.fromJson(_decodeObject(response));
+  }
+
+  /// Updates which storage nodes a non-admin user may access.
+  ///
+  /// Sends `PUT /api/admin/users/{id}/storages` with
+  /// `{restrictStorages, storageIds}`. When [restrictStorages] is false the
+  /// user may reach every storage node; otherwise only [storageIds] are
+  /// allowed (an empty list intentionally grants none).
+  Future<void> updateUserStorageAccess(
+    String userId, {
+    required bool restrictStorages,
+    required List<String> storageIds,
+  }) async {
+    final cfg = _requireConfig();
+    final response = await _http.put(
+      _uri(cfg.serverUrl, '/api/admin/users/$userId/storages'),
+      headers: _authHeaders(json: true),
+      body: jsonEncode(<String, dynamic>{
+        'restrictStorages': restrictStorages,
+        'storageIds': storageIds,
+      }),
+    );
+    if (response.statusCode != 200 && response.statusCode != 204) {
+      throw _errorFrom(response, 'Failed to update storage access');
+    }
+  }
+
+  /// Deletes the account with [userId].
+  Future<void> deleteUser(String userId) async {
+    final cfg = _requireConfig();
+    final response = await _http.delete(
+      _uri(
+        cfg.serverUrl,
+        '/api/admin/users',
+        queryParameters: <String, String>{'id': userId},
+      ),
+      headers: _authHeaders(),
+    );
+    if (response.statusCode != 200 && response.statusCode != 204) {
+      throw _errorFrom(response, 'Failed to delete user');
     }
   }
 

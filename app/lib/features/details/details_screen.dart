@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/catalog/catalog_models.dart';
+import '../../core/catalog/item_deletion_service.dart';
 import '../../core/catalog/progress_controller.dart';
 import '../../core/metadata/metadata_models.dart';
 import '../../core/metadata/schedule_service.dart';
@@ -25,9 +26,11 @@ class DetailsScreen extends StatefulWidget {
     this.onSearchMetadata,
     this.onSaveMetadata,
     this.onItemUpdated,
+    this.onFetchEpisodeDetails,
     this.scheduleSource,
     this.tmdbToken,
     this.onTransfer,
+    this.deletionService,
   });
 
   final MediaItem item;
@@ -56,9 +59,21 @@ class DetailsScreen extends StatefulWidget {
   /// catalog immediately (Home/Browse reflect the new poster without a wait).
   final ValueChanged<MediaItem>? onItemUpdated;
 
+  /// Fetches per-episode metadata (overview / air date / still / runtime) for a
+  /// season from TMDB or AniList. When `null`, the fetch action is hidden.
+  final Future<List<EpisodeMetadata>> Function(
+    MediaItem item,
+    int seasonNumber,
+  )?
+  onFetchEpisodeDetails;
+
   /// Opens the cross-storage transfer flow for this item. When `null` the
   /// action is hidden.
   final Future<void> Function(MediaItem item)? onTransfer;
+
+  /// Performs source-aware deletion (server admin / local / raw S3). When
+  /// `null`, no delete actions are offered.
+  final ItemDeletionService? deletionService;
 
   @override
   State<DetailsScreen> createState() => _DetailsScreenState();
@@ -70,11 +85,19 @@ class _DetailsScreenState extends State<DetailsScreen> {
   ShowAiringStatus? _airingStatus;
   Timer? _countdownTimer;
 
+  /// Currently selected movie copy; `null` falls back to the primary variant.
+  MediaVariant? _movieVariant;
+  bool _fetchingEpisodes = false;
+
   @override
   void initState() {
     super.initState();
     _item = widget.item;
-    if (!_item.isMovie) {
+    if (_item.isMovie) {
+      if (_item.variants.isNotEmpty) {
+        _movieVariant = pickPrimaryVariant(_item.variants);
+      }
+    } else {
       final next = nextUpEpisode(_item, widget.progressController);
       final grouped = groupBySeason(_item);
       final seasons = grouped.keys.toList()..sort();
@@ -309,7 +332,11 @@ class _DetailsScreenState extends State<DetailsScreen> {
 
   Widget _buildActions(MediaItem item) {
     final progress = widget.progressController;
-    final target = playbackTargetForItem(item, progress);
+    final target = playbackTargetForItem(
+      item,
+      progress,
+      variant: item.isMovie ? _movieVariant : null,
+    );
     final resume = target == null ? null : progress.resumePositionFor(target.itemId);
     final primaryLabel = resume != null
         ? 'Resume'
@@ -369,7 +396,147 @@ class _DetailsScreenState extends State<DetailsScreen> {
               padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
             ),
           ),
+        if (widget.deletionService?.canDeleteItem(item) ?? false)
+          OutlinedButton.icon(
+            onPressed: () => _confirmAndDeleteItem(item),
+            icon: const Icon(Icons.delete_outline_rounded),
+            label: const Text('Delete Item…'),
+            style: OutlinedButton.styleFrom(
+              foregroundColor: Theme.of(context).colorScheme.error,
+              side: BorderSide(color: Theme.of(context).colorScheme.error),
+              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+            ),
+          ),
       ],
+    );
+  }
+
+  Future<void> _confirmAndDeleteItem(MediaItem item) async {
+    final service = widget.deletionService;
+    if (service == null) {
+      return;
+    }
+    final request = service.describeItem(item);
+    final confirmed = await _showDeleteConfirmation(request);
+    if (!confirmed || !mounted) {
+      return;
+    }
+    try {
+      await service.deleteItem(item);
+      if (!mounted) {
+        return;
+      }
+      Navigator.of(context).maybePop();
+    } catch (error) {
+      _showDeleteError(error);
+    }
+  }
+
+  Future<void> _confirmAndDeleteEpisode(
+    MediaItem item,
+    EpisodeItem episode,
+  ) async {
+    final service = widget.deletionService;
+    if (service == null) {
+      return;
+    }
+    final request = service.describeEpisode(item, episode);
+    final confirmed = await _showDeleteConfirmation(request);
+    if (!confirmed || !mounted) {
+      return;
+    }
+    try {
+      await service.deleteEpisode(item, episode);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _item = _item.copyWith(
+          episodes: <EpisodeItem>[
+            for (final existing in _item.episodes)
+              if (existing.id != episode.id) existing,
+          ],
+        );
+      });
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(content: Text('Deleted ${request.title}.')),
+      );
+    } catch (error) {
+      _showDeleteError(error);
+    }
+  }
+
+  Future<bool> _showDeleteConfirmation(DeleteRequest request) async {
+    final files = request.targets.isEmpty
+        ? const <String>['(no files recorded for this entry)']
+        : request.targets;
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          title: const Text('Delete permanently?'),
+          content: SizedBox(
+            width: 460,
+            child: SingleChildScrollView(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Text(
+                    'This removes “${request.title}” from '
+                    '${request.sourceLabel}. This cannot be undone.',
+                  ),
+                  const SizedBox(height: 12),
+                  const Text(
+                    'Files to remove:',
+                    style: TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(height: 6),
+                  for (final target in files)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 2),
+                      child: Text(
+                        '• $target',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: Theme.of(context).colorScheme.error,
+                foregroundColor: Theme.of(context).colorScheme.onError,
+              ),
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('Delete'),
+            ),
+          ],
+        );
+      },
+    );
+    return result ?? false;
+  }
+
+  void _showDeleteError(Object error) {
+    if (!mounted) {
+      return;
+    }
+    final message = error is DeletionNotAllowedException ||
+            error is BucketReadOnlyException
+        ? error.toString()
+        : 'Delete failed: $error';
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(
+        content: Text(message),
+        backgroundColor: Theme.of(context).colorScheme.error,
+      ),
     );
   }
 
@@ -404,12 +571,110 @@ class _DetailsScreenState extends State<DetailsScreen> {
     widget.onPlayTarget(target);
   }
 
+  /// Fetches per-episode metadata for the selected season (TMDB / AniList),
+  /// merges it into the local episode list, and persists the result.
+  Future<void> _fetchEpisodeInfo() async {
+    final callback = widget.onFetchEpisodeDetails;
+    final season = _season;
+    if (callback == null || _item.isMovie || season == null) {
+      return;
+    }
+    setState(() => _fetchingEpisodes = true);
+    try {
+      final metadata = await callback(_item, season);
+      if (!mounted) {
+        return;
+      }
+      if (metadata.isEmpty) {
+        setState(() => _fetchingEpisodes = false);
+        _showSnack('No episode details found for season $season.');
+        return;
+      }
+      final byKey = <String, EpisodeMetadata>{
+        for (final entry in metadata)
+          '${entry.seasonNumber}:${entry.episodeNumber}': entry,
+      };
+      final episodes = <EpisodeItem>[
+        for (final episode in _item.episodes)
+          _applyEpisodeMetadata(
+            episode,
+            byKey['${episode.seasonNumber}:${episode.episodeNumber}'],
+          ),
+      ];
+      final updated = _item.copyWith(episodes: episodes);
+      setState(() {
+        _item = updated;
+        _fetchingEpisodes = false;
+      });
+      widget.onItemUpdated?.call(updated);
+
+      final save = widget.onSaveMetadata;
+      if (save != null) {
+        try {
+          final saved = await save(updated);
+          if (mounted) {
+            setState(() => _item = saved);
+            widget.onItemUpdated?.call(saved);
+          }
+        } catch (_) {
+          // Persisting is best effort; the in-memory update still applies.
+        }
+      }
+      if (mounted) {
+        _showSnack('Episode details updated for season $season.');
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(() => _fetchingEpisodes = false);
+        _showSnack('Could not fetch episode details: $error');
+      }
+    }
+  }
+
+  EpisodeItem _applyEpisodeMetadata(
+    EpisodeItem episode,
+    EpisodeMetadata? metadata,
+  ) {
+    if (metadata == null) {
+      return episode;
+    }
+    final title = metadata.title;
+    final overview = metadata.overview;
+    return episode.copyWith(
+      title: (title != null && title.trim().isNotEmpty) ? title : episode.title,
+      overview: (overview != null && overview.trim().isNotEmpty)
+          ? overview
+          : episode.overview,
+      airDate: (metadata.airDate != null && metadata.airDate!.isNotEmpty)
+          ? metadata.airDate
+          : episode.airDate,
+      stillUrl: (metadata.stillUrl != null && metadata.stillUrl!.isNotEmpty)
+          ? metadata.stillUrl
+          : episode.stillUrl,
+      runtimeMin: metadata.runtimeMin ?? episode.runtimeMin,
+    );
+  }
+
+  void _showSnack(String message) {
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(content: Text(message)),
+    );
+  }
+
   Widget _buildMovieSection(MediaItem item) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(28, 4, 28, 8),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
+          if (item.variants.length > 1) ...<Widget>[
+            _buildVariantSelector(
+              variants: item.variants,
+              selected: _movieVariant,
+              onSelected: (variant) => setState(() => _movieVariant = variant),
+            ),
+            const SizedBox(height: 16),
+          ],
           Text('File', style: Theme.of(context).textTheme.titleLarge),
           const SizedBox(height: 12),
           Container(
@@ -421,7 +686,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
             child: Column(
               children: <Widget>[
-                _InfoRow(label: 'File name', value: item.fileName ?? '—'),
+                _InfoRow(label: 'File name', value: item.fileName ?? '―'),
                 _InfoRow(label: 'Size', value: formatBytes(item.sizeBytes)),
                 _InfoRow(
                   label: 'Subtitle tracks',
@@ -432,6 +697,38 @@ class _DetailsScreenState extends State<DetailsScreen> {
           ),
         ],
       ),
+    );
+  }
+
+  /// Compact `Source / Version` selector shown when a title has more than one
+  /// playable copy.
+  Widget _buildVariantSelector({
+    required List<MediaVariant> variants,
+    required MediaVariant? selected,
+    required ValueChanged<MediaVariant> onSelected,
+  }) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        Text(
+          'Source / Version',
+          style: Theme.of(context).textTheme.titleLarge,
+        ),
+        const SizedBox(height: 10),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: <Widget>[
+            for (final variant in orderedVariants(variants))
+              ChoiceChip(
+                label: Text(variant.displayLabel),
+                showCheckmark: false,
+                selected: variant.identity == selected?.identity,
+                onSelected: (_) => onSelected(variant),
+              ),
+          ],
+        ),
+      ],
     );
   }
 
@@ -485,6 +782,19 @@ class _DetailsScreenState extends State<DetailsScreen> {
                     '${episodes.length} in season',
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
+                  const Spacer(),
+                  if (widget.onFetchEpisodeDetails != null)
+                    TextButton.icon(
+                      onPressed: _fetchingEpisodes ? null : _fetchEpisodeInfo,
+                      icon: _fetchingEpisodes
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.travel_explore_rounded, size: 18),
+                      label: const Text('Fetch Episode Info'),
+                    ),
                 ],
               ),
               const SizedBox(height: 12),
@@ -522,6 +832,12 @@ class _DetailsScreenState extends State<DetailsScreen> {
                 episode: episode,
                 record: widget.progressController.progressFor(episode.id),
                 onPlayTarget: widget.onPlayTarget,
+                s3: widget.s3,
+                onDelete:
+                    (widget.deletionService?.canDeleteEpisode(item, episode) ??
+                        false)
+                    ? () => _confirmAndDeleteEpisode(item, episode)
+                    : null,
               ),
             );
           },
@@ -623,12 +939,14 @@ class _AiringBanner extends StatelessWidget {
   }
 }
 
-class _EpisodeRow extends StatelessWidget {
+class _EpisodeRow extends StatefulWidget {
   const _EpisodeRow({
     required this.item,
     required this.episode,
     required this.record,
     required this.onPlayTarget,
+    this.onDelete,
+    this.s3,
   });
 
   final MediaItem item;
@@ -636,46 +954,111 @@ class _EpisodeRow extends StatelessWidget {
   final WatchProgress? record;
   final ValueChanged<PlaybackTarget> onPlayTarget;
 
+  /// When non-null, shows a delete affordance for this episode.
+  final VoidCallback? onDelete;
+
+  /// S3 client used to resolve the episode still image.
+  final S3Client? s3;
+
+  @override
+  State<_EpisodeRow> createState() => _EpisodeRowState();
+}
+
+class _EpisodeRowState extends State<_EpisodeRow> {
+  MediaVariant? _selectedVariant;
+  bool _overviewExpanded = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.episode.variants.length > 1) {
+      _selectedVariant = pickPrimaryVariant(widget.episode.variants);
+    }
+  }
+
+  static String _formatAirDate(String value) {
+    final parsed = DateTime.tryParse(value);
+    if (parsed == null) {
+      return value;
+    }
+    final month = parsed.month.toString().padLeft(2, '0');
+    final day = parsed.day.toString().padLeft(2, '0');
+    return '${parsed.year}-$month-$day';
+  }
+
   @override
   Widget build(BuildContext context) {
     final textTheme = Theme.of(context).textTheme;
+    final episode = widget.episode;
+    final record = widget.record;
     final watched = record?.completed ?? false;
     final started =
-        record != null && !record!.completed && record!.positionSec >= 10;
-    final target = playbackTargetForEpisode(item, episode);
+        record != null && !record.completed && record.positionSec >= 10;
+    final target = playbackTargetForEpisode(
+      widget.item,
+      episode,
+      variant: _selectedVariant,
+    );
 
-    final details = <String>[
+    final meta = <String>[
       episodeCode(episode),
-      formatDuration(episode.durationSec),
+      if (episode.airDate != null && episode.airDate!.isNotEmpty)
+        _formatAirDate(episode.airDate!),
+      if (episode.runtimeMin != null && episode.runtimeMin! > 0)
+        '${episode.runtimeMin}m'
+      else
+        formatDuration(episode.durationSec),
       formatBytes(episode.sizeBytes),
-      if (episode.subtitles.isNotEmpty)
-        '${episode.subtitles.length} subtitle${episode.subtitles.length == 1 ? '' : 's'}',
+      if (episode.allSubtitleTracks.isNotEmpty)
+        '${episode.allSubtitleTracks.length} '
+            'subtitle${episode.allSubtitleTracks.length == 1 ? '' : 's'}',
     ].join(' · ');
+
+    final hasStill = episode.stillUrl != null && episode.stillUrl!.isNotEmpty;
+    final hasOverview = episode.overview.trim().isNotEmpty;
 
     return Material(
       color: MedeaColors.surface,
       borderRadius: BorderRadius.circular(MedeaTheme.radiusSmall),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
-        onTap: target == null ? null : () => onPlayTarget(target),
+        onTap: target == null ? null : () => widget.onPlayTarget(target),
         child: Padding(
           padding: const EdgeInsets.all(12),
           child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
-              Container(
-                width: 48,
-                height: 48,
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  color: MedeaColors.surfaceHigh,
-                  borderRadius: BorderRadius.circular(MedeaTheme.radiusSmall),
-                ),
-                child: Text(
-                  'E${episode.episodeNumber.toString().padLeft(2, '0')}',
-                  style: textTheme.titleMedium?.copyWith(
-                    color: MedeaColors.textPrimary,
-                  ),
-                ),
+              SizedBox(
+                width: 88,
+                height: 50,
+                child: hasStill
+                    ? S3Image(
+                        s3: widget.s3,
+                        objectKey: episode.stillUrl,
+                        cacheWidth: 240,
+                        width: 88,
+                        height: 50,
+                        fit: BoxFit.cover,
+                        borderRadius: BorderRadius.circular(
+                          MedeaTheme.radiusSmall,
+                        ),
+                        fallbackIcon: Icons.movie_outlined,
+                      )
+                    : Container(
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: MedeaColors.surfaceHigh,
+                          borderRadius: BorderRadius.circular(
+                            MedeaTheme.radiusSmall,
+                          ),
+                        ),
+                        child: Text(
+                          'E${episode.episodeNumber.toString().padLeft(2, '0')}',
+                          style: textTheme.titleMedium?.copyWith(
+                            color: MedeaColors.textPrimary,
+                          ),
+                        ),
+                      ),
               ),
               const SizedBox(width: 14),
               Expanded(
@@ -693,17 +1076,70 @@ class _EpisodeRow extends StatelessWidget {
                     ),
                     const SizedBox(height: 3),
                     Text(
-                      details,
+                      meta,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: textTheme.bodySmall,
                     ),
+                    if (hasOverview) ...<Widget>[
+                      const SizedBox(height: 6),
+                      Text(
+                        episode.overview,
+                        maxLines: _overviewExpanded ? null : 2,
+                        overflow: _overviewExpanded
+                            ? TextOverflow.visible
+                            : TextOverflow.ellipsis,
+                        style: textTheme.bodySmall?.copyWith(
+                          color: MedeaColors.textSecondary,
+                          height: 1.35,
+                        ),
+                      ),
+                      if (episode.overview.length > 120)
+                        GestureDetector(
+                          onTap: () => setState(
+                            () => _overviewExpanded = !_overviewExpanded,
+                          ),
+                          child: Padding(
+                            padding: const EdgeInsets.only(top: 2),
+                            child: Text(
+                              _overviewExpanded ? 'Show less' : 'Show more',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: MedeaTheme.accentOf(context),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                    if (episode.variants.length > 1) ...<Widget>[
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: <Widget>[
+                          for (final variant in orderedVariants(
+                            episode.variants,
+                          ))
+                            ChoiceChip(
+                              label: Text(variant.displayLabel),
+                              selected:
+                                  variant.identity ==
+                                  _selectedVariant?.identity,
+                              showCheckmark: false,
+                              visualDensity: VisualDensity.compact,
+                              onSelected: (_) =>
+                                  setState(() => _selectedVariant = variant),
+                            ),
+                        ],
+                      ),
+                    ],
                     if (started) ...<Widget>[
                       const SizedBox(height: 8),
                       ClipRRect(
                         borderRadius: BorderRadius.circular(3),
                         child: LinearProgressIndicator(
-                          value: record!.fraction,
+                          value: record.fraction,
                           minHeight: 4,
                           backgroundColor: MedeaColors.border,
                           valueColor: const AlwaysStoppedAnimation<Color>(
@@ -716,6 +1152,15 @@ class _EpisodeRow extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 10),
+              if (widget.onDelete != null)
+                IconButton(
+                  tooltip: 'Delete episode',
+                  onPressed: widget.onDelete,
+                  icon: Icon(
+                    Icons.delete_outline_rounded,
+                    color: Theme.of(context).colorScheme.error,
+                  ),
+                ),
               Icon(
                 watched
                     ? Icons.check_circle_rounded

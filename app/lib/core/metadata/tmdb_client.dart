@@ -35,6 +35,9 @@ class TmdbClient {
   /// Backdrop width used by the uploader.
   static const String backdropSize = 'w1280';
 
+  /// Still image width used for episode thumbnails.
+  static const String stillSize = 'w300';
+
   /// Combined movie + TV genre id → name map.
   static const Map<int, String> genreNames = <int, String>{
     28: 'Action',
@@ -164,6 +167,64 @@ class TmdbClient {
 
   /// Builds a `w500` poster URL from a TMDB `poster_path`, or `null`.
   static String? posterUrlFromPath(String? path) => _imageUrl(posterSize, path);
+
+  /// Builds a `w300` still URL from a TMDB `still_path`, or `null`.
+  static String? stillUrlFromPath(String? path) => _imageUrl(stillSize, path);
+
+  /// Fetches a season's episode list from `/tv/{id}/season/{season}` and maps
+  /// each entry to [EpisodeMetadata] (title, overview, air date, still, runtime).
+  Future<List<EpisodeMetadata>> fetchSeasonDetails({
+    required int tvId,
+    required int seasonNumber,
+  }) async {
+    if (!hasToken) {
+      return const <EpisodeMetadata>[];
+    }
+
+    final uri = Uri.parse('$apiBase/tv/$tvId/season/$seasonNumber');
+    final response = await _http.get(
+      uri,
+      headers: <String, String>{
+        'Authorization': 'Bearer $_readToken',
+        'Accept': 'application/json',
+      },
+    );
+
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw TmdbException(
+        response.statusCode,
+        'TMDB season lookup failed for $tvId S$seasonNumber',
+      );
+    }
+
+    final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+    if (decoded is! Map) {
+      return const <EpisodeMetadata>[];
+    }
+    final episodes = decoded['episodes'];
+    if (episodes is! List) {
+      return const <EpisodeMetadata>[];
+    }
+
+    return episodes.whereType<Map>().map((raw) {
+      final json = Map<String, dynamic>.from(raw);
+      final title = json['name']?.toString();
+      final overview = json['overview']?.toString();
+      final airDate = json['air_date']?.toString();
+      final runtime = _toInt(json['runtime']);
+      return EpisodeMetadata(
+        seasonNumber: seasonNumber,
+        episodeNumber: _toInt(json['episode_number']),
+        title: (title == null || title.trim().isEmpty) ? null : title,
+        overview: (overview == null || overview.trim().isEmpty)
+            ? null
+            : overview,
+        airDate: (airDate == null || airDate.isEmpty) ? null : airDate,
+        stillUrl: stillUrlFromPath(json['still_path']?.toString()),
+        runtimeMin: runtime > 0 ? runtime : null,
+      );
+    }).toList(growable: false);
+  }
 
   /// Builds a `w1280` backdrop URL from a TMDB `backdrop_path`, or `null`.
   static String? backdropUrlFromPath(String? path) =>

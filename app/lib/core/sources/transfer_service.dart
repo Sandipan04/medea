@@ -638,6 +638,7 @@ class TransferService {
           presigned.url,
           staged,
           contentType: file.contentType,
+          headers: presigned.headers,
           onProgress: (sent, total) => onProgress(sent),
         );
     }

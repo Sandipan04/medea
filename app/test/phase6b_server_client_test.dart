@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -447,6 +448,206 @@ void main() {
       expect(restored.userId, 'u1');
       expect(restored.isAdmin, isTrue);
       expect(restored.isValid, isTrue);
+    });
+  });
+
+  group('createStorage', () {
+    test('sends the storage type and parses the returned node', () async {
+      late Map<String, dynamic> sent;
+      final client = _connectedClient(
+        MockClient((request) async {
+          expect(request.method, 'POST');
+          expect(request.url.path, '/api/admin/storages');
+          sent = jsonDecode(request.body) as Map<String, dynamic>;
+          return _json(<String, dynamic>{
+            'storage': <String, dynamic>{
+              'id': 'node-local',
+              'name': 'Local Disk',
+              'type': 'local',
+              'endpoint': '/var/lib/medea/media',
+              'bucket': 'Local Disk',
+              'region': 'local',
+              'pathStyle': true,
+            },
+          }, 201);
+        }),
+      );
+
+      final node = await client.createStorage(
+        name: 'Local Disk',
+        type: 'local',
+        endpoint: '/var/lib/medea/media',
+      );
+
+      expect(sent['type'], 'local');
+      expect(sent['endpoint'], '/var/lib/medea/media');
+      expect(node.type, 'local');
+      expect(node.id, 'node-local');
+      client.dispose();
+    });
+
+    test('sends azure_blob credentials and container', () async {
+      late Map<String, dynamic> sent;
+      final client = _connectedClient(
+        MockClient((request) async {
+          sent = jsonDecode(request.body) as Map<String, dynamic>;
+          return _json(<String, dynamic>{
+            'storage': <String, dynamic>{
+              'id': 'node-az',
+              'name': 'Azure',
+              'type': 'azure_blob',
+              'endpoint': 'https://acct.blob.core.windows.net',
+              'bucket': 'media',
+              'region': 'azure',
+              'pathStyle': false,
+            },
+          }, 201);
+        }),
+      );
+
+      final node = await client.createStorage(
+        name: 'Azure',
+        type: 'azure_blob',
+        endpoint: 'https://acct.blob.core.windows.net',
+        bucket: 'media',
+        region: 'azure',
+        accessKey: 'acct',
+        secretKey: 'c2VjcmV0',
+        pathStyle: false,
+      );
+
+      expect(sent['type'], 'azure_blob');
+      expect(sent['bucket'], 'media');
+      expect(sent['accessKey'], 'acct');
+      expect(sent['secretKey'], 'c2VjcmV0');
+      expect(node.type, 'azure_blob');
+      client.dispose();
+    });
+  });
+
+  group('presignUpload', () {
+    test('parses driver-mandated upload headers', () async {
+      final client = _connectedClient(
+        MockClient((request) async {
+          expect(request.url.path, '/api/uploads/presign');
+          final body = jsonDecode(request.body) as Map<String, dynamic>;
+          expect(body['storageId'], 'node-az');
+          expect(body['key'], 'movies/Film/file.mkv');
+          return _json(<String, dynamic>{
+            'url':
+                'https://acct.blob.core.windows.net/media/movies/Film/file.mkv?sig=abc',
+            'method': 'PUT',
+            'headers': <String, dynamic>{'x-ms-blob-type': 'BlockBlob'},
+          }, 200);
+        }),
+      );
+
+      final presigned = await client.presignUpload(
+        storageId: 'node-az',
+        key: 'movies/Film/file.mkv',
+      );
+
+      expect(presigned.method, 'PUT');
+      expect(presigned.headers['x-ms-blob-type'], 'BlockBlob');
+      client.dispose();
+    });
+  });
+
+  group('uploadFileToPresignedUrl', () {
+    test('sends custom headers and body on the PUT', () async {
+      final dir = await Directory.systemTemp.createTemp('medea_presign_test');
+      addTearDown(() async {
+        if (await dir.exists()) {
+          await dir.delete(recursive: true);
+        }
+      });
+      final file = File('${dir.path}/upload.bin');
+      await file.writeAsBytes(<int>[1, 2, 3, 4, 5]);
+
+      Map<String, String>? receivedHeaders;
+      var receivedLength = -1;
+      final client = MedeaServerClient(
+        httpClient: MockClient((request) async {
+          expect(request.method, 'PUT');
+          receivedHeaders = request.headers;
+          receivedLength = request.bodyBytes.length;
+          return http.Response('', 200);
+        }),
+      );
+
+      await client.uploadFileToPresignedUrl(
+        Uri.parse('https://acct.blob.core.windows.net/media/x.bin?sig=abc'),
+        file,
+        contentType: 'video/x-matroska',
+        headers: <String, String>{'x-ms-blob-type': 'BlockBlob'},
+      );
+
+      expect(receivedHeaders!['x-ms-blob-type'], 'BlockBlob');
+      expect(receivedHeaders!['content-type'], 'video/x-matroska');
+      expect(receivedLength, 5);
+      client.dispose();
+    });
+  });
+
+  group('updateUserStorageAccess', () {
+    test('PUTs restrict flag and storage ids to the per-user endpoint',
+        () async {
+      Uri? requested;
+      Map<String, dynamic>? sent;
+      final client = _connectedClient(
+        MockClient((request) async {
+          requested = request.url;
+          sent = jsonDecode(request.body) as Map<String, dynamic>;
+          expect(request.method, 'PUT');
+          return http.Response('', 204);
+        }),
+      );
+
+      await client.updateUserStorageAccess(
+        'u2',
+        restrictStorages: true,
+        storageIds: <String>['node-1', 'node-2'],
+      );
+
+      expect(requested!.path, '/api/admin/users/u2/storages');
+      expect(sent!['restrictStorages'], isTrue);
+      expect(sent!['storageIds'], <String>['node-1', 'node-2']);
+      client.dispose();
+    });
+  });
+
+  group('ServerUser parsing', () {
+    test('reads restrictStorages and storageIds', () async {
+      final client = _connectedClient(
+        MockClient((request) async {
+          expect(request.url.path, '/api/admin/users');
+          return _json(<String, dynamic>{
+            'users': <Object>[
+              <String, dynamic>{
+                'id': 'u2',
+                'username': 'bob',
+                'role': 'user',
+                'restrictStorages': true,
+                'storageIds': <String>['node-1'],
+              },
+              <String, dynamic>{
+                'id': 'u1',
+                'username': 'alice',
+                'role': 'admin',
+              },
+            ],
+          }, 200);
+        }),
+      );
+
+      final users = await client.listUsers();
+
+      expect(users, hasLength(2));
+      expect(users.first.restrictStorages, isTrue);
+      expect(users.first.storageIds, <String>['node-1']);
+      expect(users.last.restrictStorages, isFalse);
+      expect(users.last.storageIds, isEmpty);
+      client.dispose();
     });
   });
 }

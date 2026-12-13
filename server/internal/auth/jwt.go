@@ -49,6 +49,11 @@ func NewManager(secret []byte, ttl time.Duration) *Manager {
 // TTL returns the configured token lifetime.
 func (m *Manager) TTL() time.Duration { return m.ttl }
 
+// Secret returns the raw signing secret. It is used by the API layer to derive
+// HMAC-signed tokens for the local disk storage driver (stream/upload URLs),
+// reusing the same server secret that already protects JWTs.
+func (m *Manager) Secret() []byte { return m.secret }
+
 var b64 = base64.RawURLEncoding
 
 // Sign creates a compact HS256 JWT for the given claims. Iat/Exp are filled in

@@ -18,6 +18,7 @@ import '../../core/server/medea_server_config.dart';
 import '../../core/sources/source_models.dart';
 import '../../core/sources/source_registry.dart';
 import '../../core/theme/medea_theme.dart';
+import 'server_admin_screen.dart';
 
 /// Entry point for connecting to Garage S3 (settings) and for the zero-setup
 /// onboarding flow, where the user can start fully offline with local folders.
@@ -39,6 +40,7 @@ class SetupScreen extends StatefulWidget {
     this.accent,
     this.onAccentChanged,
     this.onOpenStorage,
+    this.onClientProfileSelected,
   });
 
   /// Injectable repository, primarily for widget tests.
@@ -90,6 +92,10 @@ class SetupScreen extends StatefulWidget {
   /// Opens the Storage & Transfers screen. When `null` the entry is hidden.
   final VoidCallback? onOpenStorage;
 
+  /// Invoked when the user switches or clears the active client profile from
+  /// the settings section. Passes the new profile id, or `null` for none.
+  final Future<void> Function(String? clientProfileId)? onClientProfileSelected;
+
   @override
   State<SetupScreen> createState() => _SetupScreenState();
 }
@@ -110,6 +116,7 @@ class _SetupScreenState extends State<SetupScreen> {
   late final ConfigRepository _repository;
 
   bool _obscureSecret = true;
+  bool _allowDelete = false;
   bool _saving = false;
   bool _testing = false;
   String? _loadError;
@@ -148,6 +155,11 @@ class _SetupScreenState extends State<SetupScreen> {
   final Map<String, List<UserProfile>> _bucketProfiles =
       <String, List<UserProfile>>{};
 
+  /// Client-side workspaces stored on this device (source visibility + local
+  /// watch history isolation). Distinct from server accounts and bucket
+  /// [UserProfile]s.
+  ClientProfileStore _clientProfiles = ClientProfileStore.empty();
+
   @override
   void initState() {
     super.initState();
@@ -162,6 +174,7 @@ class _SetupScreenState extends State<SetupScreen> {
     }
     unawaited(_loadPrefs());
     unawaited(_loadBucketProfiles());
+    unawaited(_loadClientProfiles());
   }
 
   @override
@@ -1224,6 +1237,10 @@ class _SetupScreenState extends State<SetupScreen> {
                     _buildSourcesSection(colors),
                     const SizedBox(height: 28),
                     _buildIntegrationsCard(colors),
+                    if (widget.catalogRepository != null) ...<Widget>[
+                      const SizedBox(height: 28),
+                      _buildClientProfilesSection(colors),
+                    ],
                     if (_registry.serverSources.isNotEmpty ||
                         _registry.rawS3Sources.isNotEmpty) ...<Widget>[
                       const SizedBox(height: 28),
@@ -1469,13 +1486,20 @@ class _SetupScreenState extends State<SetupScreen> {
             onSelected: (value) {
               if (value == 'edit') {
                 _beginEdit(entry);
+              } else if (value == 'admin') {
+                unawaited(_openServerAdmin(entry));
               } else if (value == 'remove') {
                 unawaited(_removeSource(entry));
               }
             },
-            itemBuilder: (context) => const <PopupMenuEntry<String>>[
-              PopupMenuItem<String>(value: 'edit', child: Text('Edit')),
-              PopupMenuItem<String>(value: 'remove', child: Text('Remove')),
+            itemBuilder: (context) => <PopupMenuEntry<String>>[
+              const PopupMenuItem<String>(value: 'edit', child: Text('Edit')),
+              if (entry is MedeaServerSource && entry.isAdmin)
+                const PopupMenuItem<String>(
+                  value: 'admin',
+                  child: Text('Server Admin'),
+                ),
+              const PopupMenuItem<String>(value: 'remove', child: Text('Remove')),
             ],
           ),
         ],
@@ -1496,6 +1520,25 @@ class _SetupScreenState extends State<SetupScreen> {
     SourceKind.rawS3 => 'S3',
     SourceKind.local => 'LOCAL',
   };
+
+  /// Opens the admin console for an admin [MedeaServerSource], owning a
+  /// short-lived client so nothing leaks when the route closes.
+  Future<void> _openServerAdmin(MediaSourceEntry entry) async {
+    if (entry is! MedeaServerSource || !entry.isAdmin) {
+      return;
+    }
+    final client = MedeaServerClient(config: entry.toServerConfig());
+    try {
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) =>
+              ServerAdminScreen(client: client, source: entry),
+        ),
+      );
+    } finally {
+      client.dispose();
+    }
+  }
 
   Future<void> _showAddSourceSheet() async {
     final mode = await showModalBottomSheet<_AddSourceMode>(
@@ -1571,6 +1614,7 @@ class _SetupScreenState extends State<SetupScreen> {
       _regionController.text = S3Config.defaultRegion;
       _accessKeyController.clear();
       _secretController.clear();
+      _allowDelete = false;
     } else if (mode == _AddSourceMode.local) {
       _localDirectories = <String>[];
     }
@@ -1594,6 +1638,7 @@ class _SetupScreenState extends State<SetupScreen> {
       _regionController.text = entry.s3Config.region;
       _accessKeyController.text = entry.s3Config.accessKeyId;
       _secretController.text = entry.s3Config.secretAccessKey;
+      _allowDelete = entry.allowDelete;
       setState(() => _addMode = _AddSourceMode.rawS3);
     } else if (entry is LocalFolderSource) {
       _localDirectories = <String>[entry.directoryPath];
@@ -1726,6 +1771,17 @@ class _SetupScreenState extends State<SetupScreen> {
           ),
           const SizedBox(height: 16),
           ..._s3FieldChildren(false),
+          const SizedBox(height: 8),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            value: _allowDelete,
+            onChanged: (value) => setState(() => _allowDelete = value),
+            title: const Text('Allow deletion'),
+            subtitle: const Text(
+              'Allow deleting items and their S3 objects from this bucket '
+              'inside the app. Off by default so read-only buckets stay safe.',
+            ),
+          ),
           const SizedBox(height: 18),
           Wrap(
             spacing: 12,
@@ -1852,6 +1908,7 @@ class _SetupScreenState extends State<SetupScreen> {
       label: s3.bucket.trim().isEmpty ? 'S3 Bucket' : s3.bucket.trim(),
       s3Config: s3,
       activeProfileId: existing is RawS3Source ? existing.activeProfileId : null,
+      allowDelete: _allowDelete,
     );
     await _persistRegistryEntry(entry);
   }
@@ -2043,7 +2100,451 @@ class _SetupScreenState extends State<SetupScreen> {
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Client profiles (client-side workspaces)
+  // ---------------------------------------------------------------------------
+
+  Future<void> _loadClientProfiles() async {
+    final repository = widget.catalogRepository;
+    if (repository == null) {
+      return;
+    }
+    try {
+      final store = await repository.loadClientProfiles();
+      if (!mounted) {
+        return;
+      }
+      setState(() => _clientProfiles = store);
+    } catch (error) {
+      debugPrint('SetupScreen: load client profiles failed: $error');
+    }
+  }
+
+  Future<void> _persistClientProfiles(ClientProfileStore next) async {
+    final repository = widget.catalogRepository;
+    if (repository == null) {
+      return;
+    }
+    await repository.saveClientProfiles(next);
+    if (!mounted) {
+      return;
+    }
+    setState(() => _clientProfiles = next);
+  }
+
+  String _clientSourceSummary(ClientProfile profile) {
+    if (profile.allowsAllSources) {
+      return 'All sources';
+    }
+    final labels = <String>[
+      for (final id in profile.allowedSourceIds)
+        for (final entry in _registry.entries)
+          if (entry.id == id) entry.label,
+    ];
+    if (labels.isEmpty) {
+      return 'No sources assigned';
+    }
+    return labels.join(', ');
+  }
+
+  Widget _buildClientProfilesSection(ColorScheme colors) {
+    final activeId = _prefs?.activeClientProfileId;
+    final profiles = _clientProfiles.profiles;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        _buildSectionHeader(colors, 'CLIENT PROFILES'),
+        const SizedBox(height: 4),
+        Text(
+          'Local workspaces that decide which sources are visible and which '
+          'watch history is active on this device.',
+          style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
+        ),
+        const SizedBox(height: 12),
+        if (profiles.isEmpty)
+          Container(
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: colors.onSurface.withValues(alpha: 0.06),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: colors.outlineVariant),
+            ),
+            child: Text(
+              'No client profiles yet. Create one to scope sources and '
+              'separate watch history.',
+              style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
+            ),
+          )
+        else
+          for (final profile in profiles)
+            _buildClientProfileRow(colors, profile, activeId),
+        Align(
+          alignment: Alignment.centerRight,
+          child: TextButton.icon(
+            onPressed: _promptCreateClientProfile,
+            icon: const Icon(Icons.add_rounded, size: 18),
+            label: const Text('New Client Profile'),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildClientProfileRow(
+    ColorScheme colors,
+    ClientProfile profile,
+    String? activeId,
+  ) {
+    final isActive = profile.id == activeId;
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: isActive
+            ? colors.primary.withValues(alpha: 0.08)
+            : colors.onSurface.withValues(alpha: 0.06),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: isActive
+              ? colors.primary.withValues(alpha: 0.45)
+              : colors.outlineVariant,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(
+                isActive
+                    ? Icons.radio_button_checked
+                    : Icons.radio_button_unchecked,
+                size: 20,
+                color: colors.primary,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      profile.name,
+                      style: const TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                      ),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      _clientSourceSummary(profile),
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: colors.onSurfaceVariant,
+                      ),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
+                ),
+              ),
+              if (profile.hasPin)
+                const Padding(
+                  padding: EdgeInsets.only(right: 4),
+                  child: Icon(Icons.lock_outline, size: 15),
+                ),
+              TextButton(
+                onPressed: isActive
+                    ? null
+                    : () => _activateClientProfile(profile),
+                child: const Text('Switch'),
+              ),
+            ],
+          ),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: <Widget>[
+              TextButton.icon(
+                onPressed: () => _promptEditClientProfileSources(profile),
+                icon: const Icon(Icons.tune_rounded, size: 16),
+                label: const Text('Sources'),
+              ),
+              IconButton(
+                tooltip: 'Delete profile',
+                onPressed: () => _deleteClientProfile(profile),
+                icon: const Icon(Icons.delete_outline, size: 18),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _activateClientProfile(ClientProfile profile) async {
+    if (profile.hasPin) {
+      final pin = await _promptClientPin(profile);
+      if (pin == null || !verifyClientPin(profile, pin)) {
+        if (mounted && pin != null) {
+          _showSnack('Incorrect PIN.');
+        }
+        return;
+      }
+    }
+    final onSelected = widget.onClientProfileSelected;
+    if (onSelected != null) {
+      await onSelected(profile.id);
+    }
+    await _loadPrefs();
+    if (mounted) {
+      _showSnack('Switched to ${profile.name}.');
+    }
+  }
+
+  Future<String?> _promptClientPin(ClientProfile profile) async {
+    final controller = TextEditingController();
+    try {
+      return await showDialog<String>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: Text('Enter PIN for ${profile.name}'),
+          content: TextField(
+            controller: controller,
+            autofocus: true,
+            obscureText: true,
+            keyboardType: TextInputType.number,
+            maxLength: 4,
+            decoration: const InputDecoration(labelText: '4-digit PIN'),
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () =>
+                  Navigator.of(dialogContext).pop(controller.text.trim()),
+              child: const Text('Unlock'),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      controller.dispose();
+    }
+  }
+
+  Future<void> _promptCreateClientProfile() async {
+    final nameController = TextEditingController();
+    final pinController = TextEditingController();
+    String? error;
+    ClientProfile? created;
+    try {
+      created = await showDialog<ClientProfile>(
+        context: context,
+        builder: (dialogContext) => StatefulBuilder(
+          builder: (context, setDialogState) => AlertDialog(
+            title: const Text('New Client Profile'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                TextField(
+                  controller: nameController,
+                  autofocus: true,
+                  textCapitalization: TextCapitalization.words,
+                  decoration:
+                      const InputDecoration(labelText: 'Profile name'),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: pinController,
+                  obscureText: true,
+                  keyboardType: TextInputType.number,
+                  maxLength: 4,
+                  decoration: const InputDecoration(
+                    labelText: '4-digit PIN (optional)',
+                  ),
+                ),
+                if (error != null)
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      error!,
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+            actions: <Widget>[
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () {
+                  final name = nameController.text.trim();
+                  final pin = pinController.text.trim();
+                  if (name.isEmpty) {
+                    setDialogState(
+                      () => error = 'Profile name is required.',
+                    );
+                    return;
+                  }
+                  if (pin.isNotEmpty && !RegExp(r'^\d{4}$').hasMatch(pin)) {
+                    setDialogState(
+                      () => error = 'PIN must be exactly 4 digits.',
+                    );
+                    return;
+                  }
+                  Navigator.of(dialogContext).pop(
+                    ClientProfile(
+                      id: generateUuidV4(),
+                      name: name,
+                      pinHash: pin.isEmpty ? null : hashPin(pin),
+                      allowedSourceIds: const <String>[],
+                      createdAt: DateTime.now().toUtc().toIso8601String(),
+                    ),
+                  );
+                },
+                child: const Text('Create'),
+              ),
+            ],
+          ),
+        ),
+      );
+    } finally {
+      nameController.dispose();
+      pinController.dispose();
+    }
+    if (created == null || !mounted) {
+      return;
+    }
+    final profile = created;
+    final duplicate = _clientProfiles.profiles.any(
+      (existing) =>
+          existing.name.toLowerCase() == profile.name.toLowerCase(),
+    );
+    if (duplicate) {
+      _showSnack('A profile named "${profile.name}" already exists.');
+      return;
+    }
+    final next = _clientProfiles.withProfile(profile);
+    await _persistClientProfiles(next);
+    if (mounted) {
+      _showSnack('Client profile "${profile.name}" created.');
+    }
+  }
+
+  Future<void> _promptEditClientProfileSources(ClientProfile profile) async {
+    final entries = _registry.entries;
+    var allSources = profile.allowsAllSources;
+    final selected = <String>{...profile.allowedSourceIds};
+    final result = await showDialog<ClientProfile>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: Text('Sources for ${profile.name}'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('All sources'),
+                value: allSources,
+                onChanged: (value) =>
+                    setDialogState(() => allSources = value),
+              ),
+              if (!allSources)
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  children: <Widget>[
+                    for (final entry in entries)
+                      FilterChip(
+                        label: Text(entry.label),
+                        selected: selected.contains(entry.id),
+                        onSelected: (value) => setDialogState(() {
+                          if (value) {
+                            selected.add(entry.id);
+                          } else {
+                            selected.remove(entry.id);
+                          }
+                        }),
+                      ),
+                  ],
+                ),
+            ],
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(dialogContext).pop(
+                profile.copyWith(
+                  allowedSourceIds:
+                      allSources ? const <String>[] : selected.toList(),
+                ),
+              ),
+              child: const Text('Save'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (result == null || !mounted) {
+      return;
+    }
+    await _persistClientProfiles(_clientProfiles.withProfile(result));
+    if (mounted) {
+      _showSnack('Sources updated for ${result.name}.');
+    }
+  }
+
+  Future<void> _deleteClientProfile(ClientProfile profile) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Delete client profile'),
+        content: Text(
+          'Remove "${profile.name}" from this device? Local watch history '
+          'for this profile is kept on disk but hidden.',
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) {
+      return;
+    }
+    final wasActive = _prefs?.activeClientProfileId == profile.id;
+    await _persistClientProfiles(_clientProfiles.withoutProfile(profile.id));
+    if (wasActive) {
+      final onSelected = widget.onClientProfileSelected;
+      if (onSelected != null) {
+        await onSelected(null);
+      }
+      await _loadPrefs();
+    }
+    if (mounted) {
+      _showSnack('Client profile "${profile.name}" deleted.');
+    }
+  }
+
   Widget _buildAccountSection(ColorScheme colors) {
+    // Client profile activation and dialogs live below.
     final servers = _registry.serverSources;
     final buckets = _registry.rawS3Sources;
     return Column(

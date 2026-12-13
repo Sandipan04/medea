@@ -87,6 +87,25 @@ handles — `.mkv`, styled `.ass` typesetting, multiple audio tracks and all.
 
 ---
 
+## How Medea Compares
+
+Medea is not a Jellyfin/Emby replacement — it targets a different constraint:
+**tiny hosts, direct-play, and media that already lives in the cloud.**
+
+| | **Medea** | **Jellyfin** | **Emby** | **Kodi** |
+| --- | --- | --- | --- | --- |
+| **Model** | Hybrid: serverless **or** tiny Go control plane | Server–client | Server–client | Standalone player |
+| **License / price** | AGPL-3.0, no paywall | GPL-2.0, free | Closed core; Premiere key | GPL-2.0, free |
+| **Idle RAM** | **~20 MB** (hub); fits a 1 GB VM | 2–4 GB recommended | Heavy | Local host |
+| **Storage** | Plain folders + **S3/Azure** presigned | Local/network | Local/network | Local files |
+| **Transcoding** | **None** — direct-play `libmpv` | Yes (hw + sw) | Yes (Premiere for hw) | Local decode |
+| **Best for** | Low-RAM VPS, multi-cloud, direct-play | Free full server, DVR | Polished TV/console apps | 10-foot HTPC |
+
+Read the full write-up — architecture matrix, honest pros/cons for each, and a
+**When to Choose Which** guide — in **[docs/COMPARISON.md](docs/COMPARISON.md)**.
+
+---
+
 ## Quick Install
 
 ### Android
@@ -180,6 +199,7 @@ stand up the hub (or a raw Garage bucket) on a free-tier cloud VM.
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Multi-source model, per-item folder layout, `catalog.json` / `progress.json`, SigV4 flow, hub API, `core/` vs `features/` design. |
 | [docs/SERVER_SETUP.md](docs/SERVER_SETUP.md) | One-line hub installer, and the manual Garage S3 + Caddy + DuckDNS path on an Oracle Cloud E2.1.Micro VM. |
 | [docs/USAGE.md](docs/USAGE.md) | Sources & integrations, uploading, playback shortcuts and gestures, storage quotas, transfers, schedule, metadata editor. |
+| [docs/COMPARISON.md](docs/COMPARISON.md) | Honest technical comparison of Medea vs. Jellyfin, Emby and Kodi, plus a "When to Choose Which" guide. |
 | [docs/BUILDING.md](docs/BUILDING.md) | Building from source on Arch Linux + Android SDK, release signing, and the one-command release builder. |
 | [CHANGELOG.md](CHANGELOG.md) | Release history: v1.0.0 → v1.1.0 → v2.0.0. |
 

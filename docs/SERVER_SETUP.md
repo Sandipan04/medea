@@ -27,7 +27,8 @@ What the installer does:
 - Shows an interactive **whiptail**/**dialog** TUI (falling back to plain `read`
   prompts on a bare terminal). It re-attaches to `/dev/tty` when piped, so the
   `curl … -o … && sudo bash …` form stays interactive.
-- Detects the distro and CPU arch (`amd64`/`arm64`).
+- Runs a **pre-flight check**: detects the distro (`ubuntu`/`debian`/`arch`/`fedora`), CPU arch (`amd64`/`arm64`), active services (`garage`, `caddy`, `nginx`, `cloudflared`, `tailscaled`), and bound ports via `ss -tlnp` (`80`, `443`, `3900`, `8080`). If `8080` is taken it **auto-suggests the next free port**.
+- Walks a **Storage Mode** menu (default **Local Disk**, see below), then a **Reverse Proxy / HTTPS** menu (Caddy / Nginx snippet / Skip).
 - Acquires the server binary in this order: an explicit `--binary <path>` you
   pass locally, then a local `go build` when the Go toolchain and source are
   present, then a download from
@@ -50,6 +51,29 @@ The installer is idempotent: re-running it upgrades the service in place, and
 its menu also offers **Uninstall**. The hub stores state in a SQLite database
 under the data directory; back that directory up.
 
+### Installer menus
+
+**Storage Mode (default: Local Disk):**
+
+1. **Local Disk Storage** — recommended for a single VM. Creates
+   `/var/lib/medea/media` (owned by `medea:medea`), optionally sets a GB quota,
+   and auto-registers the node via `medea-server add-storage`.
+2. **Connect Existing Garage / External S3** — prompts for endpoint, bucket
+   and keys and registers it.
+3. **Skip Storage for Now** — configure later from the app's **Server Admin**
+   panel.
+
+**Reverse Proxy / HTTPS:**
+
+1. **Caddy** — auto-detects an existing install (or installs one if 80/443 are
+   free), safely injects `handle /api/*` (and `/` when no Garage is running)
+   into the matching domain block without duplicating it, wraps bare
+   `reverse_proxy` in `handle { … }`, and takes a **timestamped backup** before
+   running `caddy validate` with automatic rollback on failure.
+2. **Nginx** — prints a ready-to-paste snippet with `client_max_body_size 0;`
+   and `proxy_buffering off;` so large uploads and range seeks work.
+3. **Skip / Bring Your Own** — Tailscale Serve, Cloudflare Tunnel, etc.
+
 ### Hub runtime configuration
 
 The systemd unit sets these environment variables (see `/etc/medea/medea.env`):
@@ -64,7 +88,46 @@ The systemd unit sets these environment variables (see `/etc/medea/medea.env`):
 With the hub running behind Caddy, point the app at it under **Add source →
 Medea Hub Server** and sign in with the admin account the installer created.
 Storage nodes (each with its own `maxStorageBytes`) are managed by admins via
-`/api/admin/storages`.
+`/api/admin/storages` or the `medea-server add-storage` CLI.
+
+### Storage node types
+
+A storage node is a place the hub can hand out **short-lived presigned URLs**
+for. The `type` column accepts:
+
+- **`local` — VM local disk.** Uses `endpoint` (or `root_path`) as the base
+  directory, e.g. `/var/lib/medea/media`. Files are stored in Medea's
+  standardized per-item folder layout. The hub signs an HMAC-SHA256 token (JWT
+  secret, **1 h TTL**) and streams the file itself:
+  - `GET /api/local-stream?token=…` uses `http.ServeContent`, so **HTTP `Range`**
+    works and seeking is instant with **zero extra RAM**.
+  - `PUT /api/local-upload?token=…` streams the request body **directly to disk**
+    (`io.Copy`), creating parent folders and enforcing `max_storage_bytes`.
+  - Path-traversal is blocked: the resolved path is `filepath.Clean`-ed and must
+    stay inside `root_path`.
+- **`s3` — S3-compatible** (Garage / R2 / AWS / B2). Presigned SigV4 URLs
+  (unchanged; existing `s3` rows keep working).
+- **`azure_blob` — Azure Blob Storage.** Pure-Go SAS signer
+  (`sv=2022-11-02`, `sr=b`): `sp=r` for playback, `sp=cw` for uploads, `sp=d`
+  for deletes. Store `endpoint` as `https://<account>.blob.core.windows.net`,
+  `bucket` as the **container name**, `access_key` as the **storage account
+  name**, and `secret_key` as the **base64 account key** (never returned by the
+  API). Azure Blob `PUT` requires the header `x-ms-blob-type: BlockBlob`, which
+  the hub returns in the presign response and the app sends automatically.
+
+New columns/types are added with safe `ALTER TABLE` migrations, so upgrading an
+existing hub is non-destructive.
+
+### Per-user storage access scoping
+
+Admins always see **all** storage nodes. Non-admin users are unrestricted by
+default; set the `restrict_storages` flag to scope them to an explicit
+allow-list stored in `user_storage_access (user_id, storage_id)`. Manage it in
+the app's **Server Admin → Users → Storage Access** editor, or via
+`PUT /api/admin/users/{id}/storages` with
+`{"restrictStorages": true, "storageIds": ["…"]}`. Scoping is enforced on
+`GET /api/catalog` (filtered), `GET /api/stream-url` (`403` when forbidden) and
+`GET /api/storages/stats`.
 
 ---
 

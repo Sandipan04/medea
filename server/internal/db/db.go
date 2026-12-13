@@ -132,9 +132,19 @@ CREATE TABLE IF NOT EXISTS watch_progress (
     PRIMARY KEY (user_id, item_id)
 );
 
+-- user_storage_access scopes a non-admin account to a subset of storage nodes.
+-- It is only consulted when users.restrict_storages = 1; otherwise the account
+-- may see every storage node (the backward-compatible default).
+CREATE TABLE IF NOT EXISTS user_storage_access (
+    user_id    TEXT NOT NULL,
+    storage_id TEXT NOT NULL,
+    PRIMARY KEY (user_id, storage_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_episodes_media_item ON episodes(media_item_id);
 CREATE INDEX IF NOT EXISTS idx_watch_progress_user ON watch_progress(user_id);
 CREATE INDEX IF NOT EXISTS idx_media_items_storage ON media_items(storage_id);
+CREATE INDEX IF NOT EXISTS idx_user_storage_access_user ON user_storage_access(user_id);
 `
 
 func (d *DB) migrate() error {
@@ -147,9 +157,14 @@ func (d *DB) migrate() error {
 	// after v1 are applied here. Duplicate-column errors are ignored, which keeps
 	// this fully idempotent for fresh and upgraded databases alike.
 	additive := []string{
+		`ALTER TABLE users ADD COLUMN restrict_storages INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE storage_nodes ADD COLUMN max_storage_bytes INTEGER`,
 		`ALTER TABLE media_items ADD COLUMN size_bytes INTEGER`,
 		`ALTER TABLE episodes ADD COLUMN size_bytes INTEGER`,
+		`ALTER TABLE episodes ADD COLUMN overview TEXT`,
+		`ALTER TABLE episodes ADD COLUMN air_date TEXT`,
+		`ALTER TABLE episodes ADD COLUMN still_url TEXT`,
+		`ALTER TABLE episodes ADD COLUMN runtime_min INTEGER`,
 	}
 	for _, stmt := range additive {
 		if _, err := d.SQL.Exec(stmt); err != nil && !isDuplicateColumn(err) {

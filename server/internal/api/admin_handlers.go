@@ -16,7 +16,8 @@ type createUserRequest struct {
 	Role     string `json:"role"`
 }
 
-// handleListUsers returns every account (never password hashes).
+// handleListUsers returns every account (never password hashes), including each
+// non-admin's storage scope so the admin panel can render the access editor.
 func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 	users, err := s.DB.ListUsers()
 	if err != nil {
@@ -25,7 +26,13 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]userResponse, 0, len(users))
 	for _, u := range users {
-		out = append(out, toUserResponse(u))
+		resp := toUserResponse(u)
+		if u.Role != "admin" && u.RestrictStorages {
+			if ids, err := s.DB.UserStorageIDs(u.ID); err == nil {
+				resp.StorageIDs = ids
+			}
+		}
+		out = append(out, resp)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"users": out})
 }
@@ -158,15 +165,20 @@ func (s *Server) handleUpsertStorage(w http.ResponseWriter, r *http.Request) {
 	in.Endpoint = strings.TrimSpace(in.Endpoint)
 	in.Bucket = strings.TrimSpace(in.Bucket)
 	in.AccessKey = strings.TrimSpace(in.AccessKey)
-	if in.Endpoint == "" || in.Bucket == "" || in.AccessKey == "" {
-		writeError(w, http.StatusBadRequest, "endpoint, bucket and accessKey are required")
+	storageType := normalizeStorageType(in.Type)
+	if in.Endpoint == "" {
+		writeError(w, http.StatusBadRequest, "endpoint is required")
+		return
+	}
+	if storageType != storageTypeLocal && (in.Bucket == "" || in.AccessKey == "") {
+		writeError(w, http.StatusBadRequest, "bucket and accessKey are required")
 		return
 	}
 
 	node := s3.StorageNode{
 		ID:        strings.TrimSpace(in.ID),
 		Name:      strings.TrimSpace(in.Name),
-		Type:      strings.TrimSpace(in.Type),
+		Type:      storageType,
 		Endpoint:  in.Endpoint,
 		Bucket:    in.Bucket,
 		Region:    strings.TrimSpace(in.Region),
@@ -177,12 +189,20 @@ func (s *Server) handleUpsertStorage(w http.ResponseWriter, r *http.Request) {
 		node.MaxStorageBytes = in.MaxStorageBytes
 	}
 	if node.Name == "" {
-		node.Name = node.Bucket
+		if node.Bucket != "" {
+			node.Name = node.Bucket
+		} else {
+			node.Name = "Local Disk"
+		}
 	}
-	if node.Type == "" {
-		node.Type = "s3"
-	}
-	if node.Region == "" {
+	if storageType == storageTypeLocal {
+		if node.Bucket == "" {
+			node.Bucket = node.Name
+		}
+		if node.Region == "" {
+			node.Region = "local"
+		}
+	} else if node.Region == "" {
 		node.Region = "garage"
 	}
 	node.PathStyle = true
@@ -208,7 +228,7 @@ func (s *Server) handleUpsertStorage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "database unavailable")
 		return
 	}
-	if node.SecretKey == "" {
+	if node.SecretKey == "" && storageType != storageTypeLocal {
 		writeError(w, http.StatusBadRequest, "secretKey is required")
 		return
 	}
@@ -238,6 +258,56 @@ func (s *Server) handleDeleteStorage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+type updateUserStorageRequest struct {
+	RestrictStorages bool     `json:"restrictStorages"`
+	StorageIDs       []string `json:"storageIds"`
+}
+
+// handleUpdateUserStorageAccess sets a non-admin user's storage scope. Admins
+// always keep access to every storage node, so their restrict flag is forced
+// off regardless of the request.
+func (s *Server) handleUpdateUserStorageAccess(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "user id is required")
+		return
+	}
+
+	var req updateUserStorageRequest
+	if err := decodeJSONLoose(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	target, err := s.DB.GetUserByID(id)
+	if err != nil {
+		if isNotFound(err) {
+			writeError(w, http.StatusNotFound, "user not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "database unavailable")
+		return
+	}
+
+	restrict := req.RestrictStorages
+	if target.Role == "admin" {
+		restrict = false
+	}
+	if err := s.DB.SetUserStorageAccess(id, restrict, req.StorageIDs); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not update storage access")
+		return
+	}
+
+	resp := toUserResponse(*target)
+	resp.RestrictStorages = restrict
+	if restrict {
+		if ids, err := s.DB.UserStorageIDs(id); err == nil {
+			resp.StorageIDs = ids
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // resourceID resolves an id from the query string, falling back to a JSON body

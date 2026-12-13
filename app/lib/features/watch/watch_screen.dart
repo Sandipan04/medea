@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
@@ -19,6 +20,7 @@ import '../../core/player/playback_target.dart';
 import '../../core/s3/s3_client.dart';
 import '../../core/server/medea_server_client.dart';
 import '../../core/sources/source_models.dart';
+import '../../core/sources/source_registry.dart';
 
 /// Orientation behaviour chosen from the player overlay.
 ///
@@ -38,6 +40,7 @@ class WatchScreen extends StatefulWidget {
     required this.s3,
     required this.progressController,
     this.serverClient,
+    this.runtime,
     this.openSubtitlesApiKey,
   });
 
@@ -48,6 +51,10 @@ class WatchScreen extends StatefulWidget {
   /// Optional Medea Hub Server client used to mint presigned URLs for
   /// [MediaSourceType.medeaServer] targets.
   final MedeaServerClient? serverClient;
+
+  /// Optional live source registry. Needed to download external subtitle/audio
+  /// tracks that live on a different source than the playing video.
+  final SourceRuntime? runtime;
 
   /// Optional OpenSubtitles API key enabling in-app subtitle downloads.
   final String? openSubtitlesApiKey;
@@ -103,6 +110,10 @@ class _WatchScreenState extends State<WatchScreen> {
   bool _disposed = false;
   String? _errorMessage;
   Uri? _presignedUrl;
+
+  /// Files downloaded into `temp_tracks/` for cross-source external tracks,
+  /// keyed by their owning-source identity so a re-selection reuses the copy.
+  final Map<String, String> _tempTrackPaths = <String, String>{};
 
   @override
   void initState() {
@@ -863,7 +874,13 @@ class _WatchScreenState extends State<WatchScreen> {
                 ListTile(
                   leading: const Icon(Icons.file_download_outlined),
                   title: Text(track.label),
-                  subtitle: Text('${track.lang} · ${track.format}'),
+                  subtitle: Text(
+                    _externalTrackSubtitle(
+                      lang: track.lang,
+                      format: track.format,
+                      sourceLabel: track.sourceLabel,
+                    ),
+                  ),
                   onTap: () {
                     Navigator.of(sheetContext).pop();
                     unawaited(_selectExternalAudio(track));
@@ -912,7 +929,13 @@ class _WatchScreenState extends State<WatchScreen> {
                 ListTile(
                   leading: const Icon(Icons.file_download_outlined),
                   title: Text(track.label),
-                  subtitle: Text('${track.lang} · ${track.format}'),
+                  subtitle: Text(
+                    _externalTrackSubtitle(
+                      lang: track.lang,
+                      format: track.format,
+                      sourceLabel: track.sourceLabel,
+                    ),
+                  ),
                   onTap: () {
                     Navigator.of(sheetContext).pop();
                     unawaited(_selectExternalSubtitle(track));
@@ -954,12 +977,7 @@ class _WatchScreenState extends State<WatchScreen> {
           lang: track.lang,
         );
       } catch (error) {
-        if (!mounted) {
-          return;
-        }
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Could not load subtitles: $error')),
-        );
+        _showSnack('Could not load subtitles: $error');
       }
       return;
     }
@@ -968,35 +986,44 @@ class _WatchScreenState extends State<WatchScreen> {
       return;
     }
 
-    final Uri uri;
-    if (widget.target.sourceType == MediaSourceType.medeaServer) {
-      final client = widget.serverClient;
-      final storageId = widget.target.storageId;
-      if (client == null || storageId == null || storageId.isEmpty) {
+    final sourceType = track.sourceType ?? widget.target.sourceType;
+    final sourceId = track.sourceId ?? widget.target.sourceId;
+
+    // A track owned by a different source than the playing video is fetched to
+    // a local temp file first, so libmpv never has to reach across sources.
+    if (_isForeignSource(sourceType, sourceId)) {
+      final path = await _fetchTrackToTemp(
+        storageKey: track.storageKey,
+        storageId: track.storageId,
+        sourceType: sourceType,
+        sourceId: sourceId,
+        format: track.format,
+        kind: 'sub',
+      );
+      if (path == null) {
+        _showSnack('Could not download subtitles from ${track.sourceLabel}.');
         return;
       }
       try {
-        uri = await client.getStreamUrl(storageId, track.storageKey);
-      } on MedeaServerException catch (error) {
-        if (!mounted) {
-          return;
-        }
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Could not load subtitles: ${error.message}'),
-          ),
+        await _player.selectLocalSubtitle(
+          path: path,
+          label: track.label,
+          lang: track.lang,
         );
-        return;
+      } catch (error) {
+        _showSnack('Could not load subtitles: $error');
       }
-    } else {
-      final client = widget.s3;
-      if (client == null) {
-        return;
-      }
-      uri = client.presignGetUrl(
-        track.storageKey,
-        expires: _presignLifetime,
-      );
+      return;
+    }
+
+    final uri = await _resolveStreamUrl(
+      sourceType: sourceType,
+      sourceId: sourceId,
+      storageKey: track.storageKey,
+      storageId: track.storageId,
+    );
+    if (uri == null) {
+      return;
     }
 
     try {
@@ -1006,12 +1033,7 @@ class _WatchScreenState extends State<WatchScreen> {
         lang: track.lang,
       );
     } catch (error) {
-      if (!mounted) {
-        return;
-      }
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not load subtitles: $error')),
-      );
+      _showSnack('Could not load subtitles: $error');
     }
   }
 
@@ -1025,12 +1047,7 @@ class _WatchScreenState extends State<WatchScreen> {
           lang: track.lang,
         );
       } catch (error) {
-        if (!mounted) {
-          return;
-        }
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Could not load audio track: $error')),
-        );
+        _showSnack('Could not load audio track: $error');
       }
       return;
     }
@@ -1039,35 +1056,42 @@ class _WatchScreenState extends State<WatchScreen> {
       return;
     }
 
-    final Uri uri;
-    if (widget.target.sourceType == MediaSourceType.medeaServer) {
-      final client = widget.serverClient;
-      final storageId = widget.target.storageId;
-      if (client == null || storageId == null || storageId.isEmpty) {
+    final sourceType = track.sourceType ?? widget.target.sourceType;
+    final sourceId = track.sourceId ?? widget.target.sourceId;
+
+    if (_isForeignSource(sourceType, sourceId)) {
+      final path = await _fetchTrackToTemp(
+        storageKey: track.storageKey,
+        storageId: track.storageId,
+        sourceType: sourceType,
+        sourceId: sourceId,
+        format: track.format,
+        kind: 'audio',
+      );
+      if (path == null) {
+        _showSnack('Could not download audio from ${track.sourceLabel}.');
         return;
       }
       try {
-        uri = await client.getStreamUrl(storageId, track.storageKey);
-      } on MedeaServerException catch (error) {
-        if (!mounted) {
-          return;
-        }
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Could not load audio track: ${error.message}'),
-          ),
+        await _player.selectLocalAudio(
+          path: path,
+          label: track.label,
+          lang: track.lang,
         );
-        return;
+      } catch (error) {
+        _showSnack('Could not load audio track: $error');
       }
-    } else {
-      final client = widget.s3;
-      if (client == null) {
-        return;
-      }
-      uri = client.presignGetUrl(
-        track.storageKey,
-        expires: _presignLifetime,
-      );
+      return;
+    }
+
+    final uri = await _resolveStreamUrl(
+      sourceType: sourceType,
+      sourceId: sourceId,
+      storageKey: track.storageKey,
+      storageId: track.storageId,
+    );
+    if (uri == null) {
+      return;
     }
 
     try {
@@ -1077,12 +1101,202 @@ class _WatchScreenState extends State<WatchScreen> {
         lang: track.lang,
       );
     } catch (error) {
-      if (!mounted) {
-        return;
+      _showSnack('Could not load audio track: $error');
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Cross-source external track routing
+  // ---------------------------------------------------------------------------
+
+  /// Whether a track's owning [type]/[sourceId] differs from the playing video.
+  bool _isForeignSource(MediaSourceType type, String? sourceId) {
+    final target = widget.target;
+    if (sourceId != null &&
+        target.sourceId != null &&
+        sourceId != target.sourceId) {
+      return true;
+    }
+    return type != target.sourceType;
+  }
+
+  /// Builds a stream/download URL for a track using its *owning* source.
+  Future<Uri?> _resolveStreamUrl({
+    required MediaSourceType sourceType,
+    required String? sourceId,
+    required String storageKey,
+    String? storageId,
+  }) async {
+    if (sourceType == MediaSourceType.medeaServer) {
+      final client = widget.runtime?.serverFor(sourceId) ?? widget.serverClient;
+      final sid = storageId ?? widget.target.storageId;
+      if (client == null || sid == null || sid.isEmpty) {
+        _showSnack('No server connection for that track.');
+        return null;
       }
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not load audio track: $error')),
-      );
+      try {
+        return await client.getStreamUrl(sid, storageKey);
+      } on MedeaServerException catch (error) {
+        _showSnack('Could not load track: ${error.message}');
+        return null;
+      }
+    }
+    final client = widget.runtime?.s3For(sourceId) ?? widget.s3;
+    if (client == null) {
+      return null;
+    }
+    return client.presignGetUrl(storageKey, expires: _presignLifetime);
+  }
+
+  /// Downloads a foreign-source track into `<appSupportDir>/medea/temp_tracks/`
+  /// and returns its local path, or `null` on failure.
+  Future<String?> _fetchTrackToTemp({
+    required String storageKey,
+    String? storageId,
+    required MediaSourceType sourceType,
+    required String? sourceId,
+    required String format,
+    required String kind,
+  }) async {
+    final cacheKey =
+        '${sourceId ?? sourceType.name}|${storageId ?? ''}|$storageKey';
+    final cached = _tempTrackPaths[cacheKey];
+    if (cached != null) {
+      final file = File(cached);
+      if (await file.exists()) {
+        return cached;
+      }
+    }
+
+    final Directory dir;
+    try {
+      final base = await getApplicationSupportDirectory();
+      dir = Directory('${base.path}/medea/temp_tracks');
+      await dir.create(recursive: true);
+    } catch (error) {
+      debugPrint('WatchScreen: temp_tracks unavailable: $error');
+      return null;
+    }
+
+    final bytes = await _downloadTrackBytes(
+      storageKey: storageKey,
+      storageId: storageId,
+      sourceType: sourceType,
+      sourceId: sourceId,
+    );
+    if (bytes == null || bytes.isEmpty) {
+      return null;
+    }
+
+    final extension = _trackExtension(format, storageKey);
+    final name = _sanitizeTrackName(storageKey, kind);
+    final file = File('${dir.path}/$name.$extension');
+    try {
+      await file.writeAsBytes(bytes, flush: true);
+    } catch (error) {
+      debugPrint('WatchScreen: failed to write temp track: $error');
+      return null;
+    }
+    _tempTrackPaths[cacheKey] = file.path;
+    return file.path;
+  }
+
+  /// Fetches raw bytes for [storageKey] from its owning source.
+  Future<List<int>?> _downloadTrackBytes({
+    required String storageKey,
+    String? storageId,
+    required MediaSourceType sourceType,
+    required String? sourceId,
+  }) async {
+    try {
+      if (sourceType == MediaSourceType.medeaServer) {
+        final client =
+            widget.runtime?.serverFor(sourceId) ?? widget.serverClient;
+        final sid = storageId ?? widget.target.storageId;
+        if (client == null || sid == null || sid.isEmpty) {
+          return null;
+        }
+        final url = await client.getStreamUrl(sid, storageKey);
+        final response = await http.get(url);
+        if (response.statusCode != 200) {
+          debugPrint(
+            'WatchScreen: track download HTTP ${response.statusCode}',
+          );
+          return null;
+        }
+        return response.bodyBytes;
+      }
+      final client = widget.runtime?.s3For(sourceId) ?? widget.s3;
+      if (client == null) {
+        return null;
+      }
+      return await client.getObject(storageKey);
+    } catch (error) {
+      debugPrint('WatchScreen: failed to download track: $error');
+      return null;
+    }
+  }
+
+  /// Best-effort file extension for a track (from its declared format, then the
+  /// object key). Falls back to `bin`, which libmpv still probes by content.
+  static String _trackExtension(String format, String storageKey) {
+    final fmt = format.trim().toLowerCase();
+    if (fmt.isNotEmpty && fmt.length <= 4 && !fmt.contains(' ')) {
+      return fmt;
+    }
+    final lower = storageKey.toLowerCase();
+    final dot = lower.lastIndexOf('.');
+    if (dot >= 0 && dot < lower.length - 1 && lower.length - dot <= 6) {
+      final ext = lower.substring(dot + 1);
+      if (ext.isNotEmpty && !ext.contains('/')) {
+        return ext;
+      }
+    }
+    return 'bin';
+  }
+
+  static String _sanitizeTrackName(String storageKey, String kind) {
+    final safe = storageKey.replaceAll(RegExp(r'[^A-Za-z0-9]+'), '_');
+    final trimmed = safe.length > 48 ? safe.substring(safe.length - 48) : safe;
+    final stamp = DateTime.now().microsecondsSinceEpoch;
+    return '${kind}_${trimmed.isEmpty ? 'track' : trimmed}_$stamp';
+  }
+
+  /// Compact `English (.srt) • from OCI Server` descriptor for a track badge.
+  static String _externalTrackSubtitle({
+    required String lang,
+    required String format,
+    required String? sourceLabel,
+  }) {
+    final codec = format.trim();
+    final descriptor = lang.isEmpty
+        ? (codec.isEmpty ? 'External' : codec)
+        : (codec.isEmpty ? lang : '$lang ($codec)');
+    final label = sourceLabel?.trim() ?? '';
+    return label.isEmpty ? descriptor : '$descriptor • from $label';
+  }
+
+  Future<void> _cleanupTempTracks() async {
+    final paths = _tempTrackPaths.values.toList(growable: false);
+    _tempTrackPaths.clear();
+    for (final path in paths) {
+      try {
+        final file = File(path);
+        if (await file.exists()) {
+          await file.delete();
+        }
+      } catch (_) {
+        // Best effort.
+      }
+    }
+    try {
+      final base = await getApplicationSupportDirectory();
+      final dir = Directory('${base.path}/medea/temp_tracks');
+      if (await dir.exists() && await dir.list().isEmpty) {
+        await dir.delete();
+      }
+    } catch (_) {
+      // Best effort; leftover empty temp dir is harmless.
     }
   }
 
@@ -1259,6 +1473,7 @@ class _WatchScreenState extends State<WatchScreen> {
     _disposed = true;
     _controlsTimer?.cancel();
     _feedbackTimer?.cancel();
+    unawaited(_cleanupTempTracks());
     unawaited(_systemVolumeSub?.cancel() ?? Future<void>.value());
     if (_isMobile) {
       unawaited(VolumeController.instance.removeListener());

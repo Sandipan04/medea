@@ -6,7 +6,9 @@ import 'package:media_kit/media_kit.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'core/catalog/catalog_models.dart';
+import 'core/catalog/catalog_dedup.dart';
 import 'core/catalog/catalog_repository.dart';
+import 'core/catalog/item_deletion_service.dart';
 import 'core/catalog/profile_models.dart';
 import 'core/catalog/progress_controller.dart';
 import 'core/config/app_preferences_repository.dart';
@@ -29,6 +31,7 @@ import 'features/details/metadata_editor_sheet.dart';
 import 'features/home/home_screen.dart';
 import 'features/schedule/schedule_screen.dart';
 import 'features/setup/setup_screen.dart';
+import 'features/setup/server_admin_screen.dart';
 import 'features/storage/storage_screen.dart';
 import 'features/storage/transfer_sheet.dart';
 import 'features/uploader/uploader_screen.dart';
@@ -119,7 +122,7 @@ class _AppRootState extends State<AppRoot> {
     final repository = CatalogRepository(
       s3: runtime.s3For(null),
       deviceId: prefs.deviceId,
-      profileId: prefs.activeProfileId,
+      profileId: prefs.activeClientProfileId ?? prefs.activeProfileId,
     );
 
     if (!mounted) {
@@ -187,6 +190,22 @@ class _AppRootState extends State<AppRoot> {
     await _reloadConfig();
   }
 
+  /// Persists the selected client profile and reloads the repository binding so
+  /// local progress, per-device sync and catalog filtering follow the profile.
+  Future<void> _selectClientProfile(String? clientProfileId) async {
+    final prefs = _prefs;
+    if (prefs == null) {
+      return;
+    }
+    final updated = prefs.copyWith(activeClientProfileId: clientProfileId);
+    await _prefsRepository.save(updated);
+
+    if (!mounted) {
+      return;
+    }
+    await _reloadConfig();
+  }
+
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
@@ -237,6 +256,7 @@ class _AppRootState extends State<AppRoot> {
       prefs: prefs,
       onSettingsSaved: _reloadConfig,
       onProfileSelected: _selectProfile,
+      onClientProfileSelected: _selectClientProfile,
       accent: _accent,
       onAccentChanged: _setAccent,
     );
@@ -275,6 +295,7 @@ class MedeaShell extends StatefulWidget {
     required this.prefs,
     required this.onSettingsSaved,
     required this.onProfileSelected,
+    required this.onClientProfileSelected,
     required this.accent,
     required this.onAccentChanged,
   });
@@ -290,6 +311,9 @@ class MedeaShell extends StatefulWidget {
   final AppPreferences prefs;
   final VoidCallback onSettingsSaved;
   final Future<void> Function(String? profileId) onProfileSelected;
+
+  /// Invoked when the user switches the active [ClientProfile].
+  final Future<void> Function(String? clientProfileId) onClientProfileSelected;
 
   /// The app-wide accent preset currently applied to the theme.
   final MedeaAccent accent;
@@ -316,11 +340,14 @@ class _MedeaShellState extends State<MedeaShell> {
   bool _loadingCatalog = true;
   bool _refreshing = false;
   bool _offline = false;
-  ProfileStore _profiles = ProfileStore.empty();
+  ClientProfileStore _clientProfiles = ClientProfileStore.empty();
 
   S3Client? get _primaryS3 => widget.runtime.s3For(null);
   MedeaServerClient? get _primaryServer => widget.runtime.serverFor(null);
   bool get _hasRawS3 => _primaryS3 != null;
+  bool get _hasAdminServer =>
+      widget.runtime.serverSources.any((source) => source.isAdmin);
+  bool get _canUpload => _hasRawS3 || _hasAdminServer;
 
   @override
   void initState() {
@@ -335,7 +362,8 @@ class _MedeaShellState extends State<MedeaShell> {
     _scheduleService = ScheduleService();
     _progressController = ProgressController(
       repository: widget.repository,
-      profileId: widget.prefs.activeProfileId,
+      profileId:
+          widget.prefs.activeClientProfileId ?? widget.prefs.activeProfileId,
       deviceId: widget.prefs.deviceId,
       fetchRemote: server == null ? null : () => server.fetchProgress(),
       pushRemote: server == null
@@ -359,17 +387,14 @@ class _MedeaShellState extends State<MedeaShell> {
   }
 
   Future<void> _loadProfiles() async {
-    if (_primaryS3 == null) {
-      return;
-    }
+    // Client profiles live on this device and are always available.
     try {
-      final profiles = await widget.repository.loadProfiles();
-      if (!mounted) {
-        return;
+      final clientProfiles = await widget.repository.loadClientProfiles();
+      if (mounted) {
+        setState(() => _clientProfiles = clientProfiles);
       }
-      setState(() => _profiles = profiles);
     } catch (error) {
-      debugPrint('MedeaShell: failed to load profiles: $error');
+      debugPrint('MedeaShell: failed to load client profiles: $error');
     }
   }
 
@@ -395,11 +420,20 @@ class _MedeaShellState extends State<MedeaShell> {
         ? MediaCatalog.initial().libraries
         : result.libraries;
 
+    final sourceLabels = <String, String>{
+      for (final entry in widget.registry.entries) entry.id: entry.label,
+    };
+    final deduped = mergeDuplicateCatalogItems(
+      result.items,
+      sourceLabels: sourceLabels,
+    );
+    final items = filterItemsForProfile(deduped, _allowedSourceIds);
+
     final merged = MediaCatalog(
       version: 1,
       updatedAt: DateTime.now().toUtc().toIso8601String(),
       libraries: libraries,
-      items: result.items,
+      items: items,
     );
 
     setState(() {
@@ -529,12 +563,36 @@ class _MedeaShellState extends State<MedeaShell> {
           ),
           onSaveMetadata: _saveMetadata,
           onItemUpdated: _patchCatalogItem,
+          onFetchEpisodeDetails: (item, season) =>
+              _metadataService.fetchEpisodeDetails(
+                item,
+                seasonNumber: season,
+              ),
           scheduleSource: _scheduleService,
           tmdbToken: widget.integrations.tmdbReadToken,
           onTransfer: _openTransferForItem,
+          deletionService: ItemDeletionService(
+            runtime: widget.runtime,
+            refreshCatalog: _loadCatalog,
+          ),
         ),
       ),
     );
+  }
+
+  /// Opens the Server Admin console for an admin [MedeaServerSource], owning a
+  /// short-lived client so nothing leaks when the route closes.
+  Future<void> _openServerAdminForSource(MedeaServerSource source) async {
+    final client = MedeaServerClient(config: source.toServerConfig());
+    try {
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => ServerAdminScreen(client: client, source: source),
+        ),
+      );
+    } finally {
+      client.dispose();
+    }
   }
 
   /// Opens the cross-storage transfer flow for a single item.
@@ -608,6 +666,7 @@ class _MedeaShellState extends State<MedeaShell> {
           target: target,
           s3: s3,
           serverClient: serverClient,
+          runtime: widget.runtime,
           progressController: _progressController,
           openSubtitlesApiKey: widget.integrations.openSubtitlesApiKey,
         ),
@@ -626,27 +685,27 @@ class _MedeaShellState extends State<MedeaShell> {
     );
   }
 
-  UserProfile? get _activeProfile {
-    final id = widget.prefs.activeProfileId;
+  ClientProfile? get _activeClientProfile {
+    final id = widget.prefs.activeClientProfileId;
     if (id == null) {
       return null;
     }
-    return _profiles.byId(id);
+    return _clientProfiles.byId(id);
   }
 
+  /// Source ids the active client profile may see, or `null` for all sources.
+  List<String>? get _allowedSourceIds => _activeClientProfile?.sourceFilter;
+
   Future<void> _showProfileSwitcher() async {
-    if (_primaryS3 == null) {
-      return;
-    }
-    if (_profiles.profiles.isEmpty) {
+    if (_clientProfiles.profiles.isEmpty) {
       await _loadProfiles();
     }
     if (!mounted) {
       return;
     }
-    final profiles = _profiles.profiles;
+    final profiles = _clientProfiles.profiles;
 
-    final selectedId = widget.prefs.activeProfileId;
+    final selectedId = widget.prefs.activeClientProfileId;
     final result = await showDialog<String>(
       context: context,
       builder: (dialogContext) {
@@ -657,7 +716,8 @@ class _MedeaShellState extends State<MedeaShell> {
               const Padding(
                 padding: EdgeInsets.fromLTRB(24, 0, 24, 8),
                 child: Text(
-                  'No profiles yet. Create one to separate watch history.',
+                  'No profiles yet. Create one to separate watch history and '
+                  'choose which sources it can see.',
                   style: TextStyle(fontSize: 12),
                 ),
               ),
@@ -700,43 +760,43 @@ class _MedeaShellState extends State<MedeaShell> {
       return;
     }
     if (result == _createProfileSentinel) {
-      await _createAndSelectProfile();
+      await _createAndSelectClientProfile();
       return;
     }
     if (result == selectedId) {
       return;
     }
 
-    final profile = _profiles.byId(result);
+    final profile = _clientProfiles.byId(result);
     if (profile == null) {
       return;
     }
 
     if (profile.hasPin) {
-      final pin = await _promptPin(profile);
+      final pin = await _promptPin(profile.name);
       if (!mounted) {
         return;
       }
       if (pin == null) {
         return;
       }
-      if (!verifyPin(profile, pin)) {
+      if (!verifyClientPin(profile, pin)) {
         _showError('Incorrect PIN.');
         return;
       }
     }
 
-    await widget.onProfileSelected(profile.id);
+    await widget.onClientProfileSelected(profile.id);
   }
 
-  Future<String?> _promptPin(UserProfile profile) async {
+  Future<String?> _promptPin(String name) async {
     final controller = TextEditingController();
     try {
       return await showDialog<String>(
         context: context,
         builder: (dialogContext) {
           return AlertDialog(
-            title: Text('Enter PIN for ${profile.name}'),
+            title: Text('Enter PIN for $name'),
             content: TextField(
               controller: controller,
               autofocus: true,
@@ -764,14 +824,14 @@ class _MedeaShellState extends State<MedeaShell> {
     }
   }
 
-  /// Prompts for a profile name and optional 4-digit PIN, returning the
-  /// prospective [UserProfile] (not yet persisted) or `null` when cancelled.
-  Future<UserProfile?> _promptCreateProfile() async {
+  /// Prompts for a client profile name and optional 4-digit PIN, returning the
+  /// prospective [ClientProfile] (not yet persisted) or `null` when cancelled.
+  Future<ClientProfile?> _promptCreateClientProfile() async {
     final nameController = TextEditingController();
     final pinController = TextEditingController();
     String? error;
     try {
-      return await showDialog<UserProfile>(
+      return await showDialog<ClientProfile>(
         context: context,
         builder: (dialogContext) => StatefulBuilder(
           builder: (dialogContext, setDialogState) => AlertDialog(
@@ -828,10 +888,11 @@ class _MedeaShellState extends State<MedeaShell> {
                     return;
                   }
                   Navigator.of(dialogContext).pop(
-                    UserProfile(
+                    ClientProfile(
                       id: generateUuidV4(),
                       name: name,
                       pinHash: pin.isEmpty ? null : hashPin(pin),
+                      allowedSourceIds: const <String>[],
                       createdAt: DateTime.now().toUtc().toIso8601String(),
                     ),
                   );
@@ -848,19 +909,15 @@ class _MedeaShellState extends State<MedeaShell> {
     }
   }
 
-  /// Creates a profile (prompting for name + optional PIN), persists it to the
-  /// primary bucket's `meta/profiles.json`, and switches to it immediately.
-  Future<void> _createAndSelectProfile() async {
-    if (_primaryS3 == null) {
-      _showError('Configure a Raw S3 source to create profiles.');
-      return;
-    }
-    final draft = await _promptCreateProfile();
+  /// Creates a client profile (prompting for name + optional PIN), persists it
+  /// locally, and switches to it immediately.
+  Future<void> _createAndSelectClientProfile() async {
+    final draft = await _promptCreateClientProfile();
     if (!mounted || draft == null) {
       return;
     }
     try {
-      final store = await widget.repository.loadProfiles();
+      final store = await widget.repository.loadClientProfiles();
       final duplicate = store.profiles.any(
         (existing) =>
             existing.name.toLowerCase() == draft.name.toLowerCase(),
@@ -872,12 +929,12 @@ class _MedeaShellState extends State<MedeaShell> {
       final next = store.withProfile(draft).copyWith(
         updatedAt: DateTime.now().toUtc().toIso8601String(),
       );
-      await widget.repository.saveProfiles(next);
+      await widget.repository.saveClientProfiles(next);
       if (!mounted) {
         return;
       }
       await _loadProfiles();
-      await widget.onProfileSelected(draft.id);
+      await widget.onClientProfileSelected(draft.id);
     } catch (error) {
       _showError('Could not create profile: $error');
     }
@@ -906,11 +963,8 @@ class _MedeaShellState extends State<MedeaShell> {
   }
 
   Widget _profileBadge({required bool compact}) {
-    if (_primaryS3 == null) {
-      return const SizedBox.shrink();
-    }
     return _ProfileBadge(
-      label: _activeProfile?.name ?? 'Profile',
+      label: _activeClientProfile?.name ?? 'Profile',
       compact: compact,
       onTap: _showProfileSwitcher,
     );
@@ -987,18 +1041,20 @@ class _MedeaShellState extends State<MedeaShell> {
           tmdbToken: widget.integrations.tmdbReadToken,
         ),
       ),
-      if (_hasRawS3)
+      if (_canUpload)
         _ShellPage(
           label: 'Upload',
           icon: Icons.cloud_upload_outlined,
           selectedIcon: Icons.cloud_upload_rounded,
           body: UploaderScreen(
-            s3: _primaryS3!,
+            s3: _primaryS3,
             repository: widget.repository,
             tmdbReadToken: widget.integrations.tmdbReadToken,
             maxStorageBytes: widget.runtime.rawS3Sources.isEmpty
                 ? null
                 : widget.runtime.rawS3Sources.first.maxStorageBytes,
+            runtime: widget.runtime,
+            onOpenServerAdmin: _openServerAdminForSource,
           ),
         ),
       _ShellPage(
@@ -1017,6 +1073,7 @@ class _MedeaShellState extends State<MedeaShell> {
           accent: widget.accent,
           onAccentChanged: widget.onAccentChanged,
           onOpenStorage: _openStorageScreen,
+          onClientProfileSelected: widget.onClientProfileSelected,
         ),
       ),
     ];

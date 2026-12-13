@@ -9,6 +9,25 @@ and Linux, and the optional **Medea Hub Server** (`server/`) written in Go.
 
 ---
 
+## [2.1.0] - 2026-12-13
+
+### Added
+- **Native Local Disk Storage Driver (`medea-server`):** Store and stream media directly from plain per-item folders on the server's filesystem without requiring Garage or S3, using short-lived HMAC-signed stream/upload URLs (`http.ServeContent` with full HTTP `Range` seeking), quota enforcement, and path-traversal protection.
+- **Azure Blob Storage Driver (`medea-server`):** Pure-Go Azure Blob Service SAS signer supporting direct-to-blob streaming, `BlockBlob` uploads, object deletion, and container usage stats alongside S3-compatible buckets (Garage, Cloudflare R2, AWS S3, Backblaze B2, OCI Object Storage).
+- **Per-User Storage Access Scoping:** Admins can now restrict non-admin server accounts to specific storage nodes (`All Storages` vs. `Selected Storages`), enforced across `/api/catalog`, `/api/stream-url`, and `/api/storages/stats`.
+- **In-App Server Admin Panel:** Manage storage nodes (Local Disk, S3 Compatible, Azure Blob) and server user accounts/permissions directly from Settings.
+- **Multi-Source Deduplication & Cross-Source Tracks:** Automatically merges duplicate movies and episodes across and within storage endpoints with a variant selector on Details, and fetches subtitles/audio tracks hosted on other connected sources on the fly during playback.
+- **Per-Episode Metadata & File Deletion:** Fetch episode stills, air dates, runtimes, and overviews from TMDB/AniList; delete items or individual episodes from Local Folders, Medea Server (admin-only), or Raw S3 (opt-in `allowDelete` toggle).
+- **Client Profile Isolation:** Decoupled client-side profiles (with per-profile source filtering and isolated watch progress) from Medea Server login accounts.
+- **Smart Pre-Flight TUI Stack Installer (`server/install.sh`):** Detects OS, architecture, running services (`garage`, `caddy`, `nginx`, `cloudflared`, `tailscaled`), and bound ports; defaults to Local Disk storage via `medea-server add-storage`; safely injects `/api/*` into existing Caddyfiles without duplicating site blocks.
+- **Comparison Documentation:** Added `docs/COMPARISON.md` and a `README.md` matrix comparing Medea with Jellyfin, Emby, and Kodi.
+
+### Changed
+- **Multi-Source Uploader:** Added destination source and storage node selectors to `UploaderScreen`, plus custom presigned upload header forwarding (`x-ms-blob-type` for Azure Blob).
+- **Caddyfile Patching:** `server/install.sh` now wraps bare `reverse_proxy` directives in `handle { ... }` when injecting `/api/*` into an existing domain block, with automatic backup and rollback on validation failure.
+
+---
+
 ## [2.0.0] — 2026-12-13
 
 The "multi-source" release. Medea is no longer tied to a single S3 bucket:
@@ -37,6 +56,41 @@ one-line server installer and a signed release pipeline.
   command (`server/install.sh`), with a whiptail/dialog/plain TUI that works over
   `curl … -o … && sudo bash …`, automatic arch detection, systemd unit, admin
   bootstrap, optional Caddy HTTPS, and a health check.
+- **Multi-cloud storage drivers.** Storage nodes now support three types:
+  - **`local` (VM local disk)** — stores files under a base directory using the
+    per-item folder layout, with a strict path-traversal guard. Short-lived
+    (1 h) HMAC-SHA256 signed tokens serve
+    `GET /api/local-stream?token=…` via `http.ServeContent` (full HTTP `Range`
+    seeking, no extra RAM) and `PUT /api/local-upload?token=…` streaming
+    straight to disk with quota enforcement.
+  - **`s3`** — the existing S3-compatible presigned path (unchanged).
+  - **`azure_blob`** — pure-Go Azure Blob **service SAS** signer
+    (`sv=2022-11-02`, `sp=r|cw|d`, HMAC-SHA256 canonical string-to-sign) wired
+    into stream URL, upload presign, delete and stats; the account key is never
+    returned by the API.
+  `GET /api/stream-url`, `POST /api/uploads/presign`, item/episode `DELETE` and
+  `GET /api/storages/stats` all handle the three types (local recursive disk
+  size, Azure container listing `<Content-Length>` sum). Schema upgrades use
+  safe additive `ALTER TABLE` migrations so existing `s3` rows keep working.
+- **Per-user storage access scoping.** New
+  `user_storage_access(user_id, storage_id)` table plus a
+  `users.restrict_storages` flag (`0` = all storages, `1` = only the allow-list).
+  Admins always see every node. Scoping is enforced on `GET /api/catalog`
+  (filtered), `GET /api/stream-url` (`403` when forbidden) and
+  `GET /api/storages/stats`; admins manage it via
+  `PUT /api/admin/users/{id}/storages` or the app's **Server Admin → Users →
+  Storage Access** editor.
+- **`medea-server add-storage` CLI.** An idempotent subcommand
+  (`--type local|s3|azure_blob`, `--endpoint`, `--bucket`, `--region`,
+  `--access-key`, `--secret-key`, `--max-gb`) so installs can register storage
+  nodes without the web UI.
+- **Smart pre-flight TUI installer.** `install.sh` now detects OS/arch, running
+  services (`garage`, `caddy`, `nginx`, `cloudflared`, `tailscaled`) and bound
+  ports via `ss -tlnp`, auto-suggests a free port when `8080` is taken, and adds
+  a **Storage Mode** menu (Local Disk default → `/var/lib/medea/media` owned by
+  `medea:medea`, optional GB quota, auto-registered), plus a **Reverse Proxy /
+  HTTPS** menu (Caddy inject/validate/rollback with timestamped backup; Nginx
+  snippet with `client_max_body_size 0;` and `proxy_buffering off;`; Skip/BYO).
 - **Per-endpoint storage quotas.** Every source (Local, Raw S3, Medea Server)
   carries an optional `maxStorageBytes`. Usage is computed per endpoint
   (recursive directory sizes + free disk for local, summed `ListObjectsV2`
@@ -78,6 +132,10 @@ one-line server installer and a signed release pipeline.
     `audio/`.
   Legacy flat `media/…` keys keep working — the scanner and player always read
   the key stored on each catalog item.
+- **Comparison guide.** New [`docs/COMPARISON.md`](docs/COMPARISON.md) with an
+  architecture/philosophy matrix, per-project pros & cons, and a "When to Choose
+  Which" guide for Medea vs. Jellyfin, Emby and Kodi; `README.md` gains a
+  "How Medea Compares" summary table.
 - **Release engineering.** `packaging/build_release.fish` now builds every v2
   artifact in one run — arm64 + universal APKs, the Arch package, the portable
   Linux tarball, static `medea-server-linux-amd64`/`-arm64` binaries and

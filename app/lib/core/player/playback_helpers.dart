@@ -57,26 +57,46 @@ EpisodeItem? nextUpEpisode(MediaItem item, ProgressController progress) {
 
 /// Builds a [PlaybackTarget] for a single episode, or `null` when the episode
 /// has no video file.
-PlaybackTarget? playbackTargetForEpisode(MediaItem item, EpisodeItem episode) {
-  final localPath = episode.localFilePath;
-  if (localPath == null || localPath.isEmpty) {
-    if (episode.storageKey.isEmpty) {
-      return null;
-    }
+///
+/// When [variant] is supplied the target plays that copy; otherwise the
+/// highest-priority variant is used. External subtitle/audio tracks from every
+/// variant are aggregated (and tagged with their owning source) so the player
+/// can offer cross-source tracks.
+PlaybackTarget? playbackTargetForEpisode(
+  MediaItem item,
+  EpisodeItem episode, {
+  MediaVariant? variant,
+}) {
+  final variants = episode.variants;
+  final selected =
+      variant ?? (variants.isNotEmpty ? pickPrimaryVariant(variants) : null);
+
+  final localPath = selected?.localFilePath ?? episode.localFilePath;
+  final storageKey = selected?.storageKey ?? episode.storageKey;
+  final sourceType = selected?.sourceType ?? item.sourceType;
+  final sourceId = selected?.sourceId ?? item.sourceId;
+  final storageId = selected?.storageId ?? item.storageId;
+
+  final hasLocal = localPath != null && localPath.isNotEmpty;
+  if (!hasLocal && storageKey.isEmpty) {
+    return null;
   }
   return PlaybackTarget(
     itemId: episode.id,
     title: item.title,
     subtitle: '${episodeCode(episode)} — ${episode.title}',
-    storageKey: episode.storageKey.isEmpty ? null : episode.storageKey,
-    localFilePath: (localPath == null || localPath.isEmpty) ? null : localPath,
-    externalSubtitles: episode.subtitles,
-    externalAudio: episode.audioTracks,
+    storageKey: storageKey.isEmpty ? null : storageKey,
+    localFilePath: hasLocal ? localPath : null,
+    externalSubtitles: variants.isEmpty
+        ? episode.subtitles
+        : aggregateSubtitleTracks(variants),
+    externalAudio:
+        variants.isEmpty ? episode.audioTracks : aggregateAudioTracks(variants),
     season: episode.seasonNumber,
     episode: episode.episodeNumber,
-    storageId: item.storageId,
-    sourceType: item.sourceType,
-    sourceId: item.sourceId,
+    storageId: storageId,
+    sourceType: sourceType,
+    sourceId: sourceId,
   );
 }
 
@@ -86,35 +106,49 @@ PlaybackTarget? playbackTargetForEpisode(MediaItem item, EpisodeItem episode) {
 /// episode. Returns `null` when there is nothing playable.
 PlaybackTarget? playbackTargetForItem(
   MediaItem item,
-  ProgressController progress,
-) {
+  ProgressController progress, {
+  MediaVariant? variant,
+}) {
   if (item.isMovie) {
-    final localPath = item.localFilePath;
-    if (localPath != null && localPath.isNotEmpty) {
+    final variants = item.variants;
+    final selected =
+        variant ?? (variants.isNotEmpty ? pickPrimaryVariant(variants) : null);
+
+    final localPath = selected?.localFilePath ?? item.localFilePath;
+    final storageKey = selected?.storageKey ?? item.storageKey;
+    final sourceType = selected?.sourceType ?? item.sourceType;
+    final sourceId = selected?.sourceId ?? item.sourceId;
+    final storageId = selected?.storageId ?? item.storageId;
+    final subtitles =
+        variants.isEmpty ? item.subtitles : aggregateSubtitleTracks(variants);
+    final audio =
+        variants.isEmpty ? item.audioTracks : aggregateAudioTracks(variants);
+
+    final hasLocal = localPath != null && localPath.isNotEmpty;
+    if (hasLocal) {
       return PlaybackTarget(
         itemId: item.id,
         title: item.title,
         localFilePath: localPath,
-        externalSubtitles: item.subtitles,
-        externalAudio: item.audioTracks,
-        storageId: item.storageId,
-        sourceType: item.sourceType,
-        sourceId: item.sourceId,
+        externalSubtitles: subtitles,
+        externalAudio: audio,
+        storageId: storageId,
+        sourceType: sourceType,
+        sourceId: sourceId,
       );
     }
-    final key = item.storageKey;
-    if (key == null || key.isEmpty) {
+    if (storageKey == null || storageKey.isEmpty) {
       return null;
     }
     return PlaybackTarget(
       itemId: item.id,
       title: item.title,
-      storageKey: key,
-      externalSubtitles: item.subtitles,
-      externalAudio: item.audioTracks,
-      storageId: item.storageId,
-      sourceType: item.sourceType,
-      sourceId: item.sourceId,
+      storageKey: storageKey,
+      externalSubtitles: subtitles,
+      externalAudio: audio,
+      storageId: storageId,
+      sourceType: sourceType,
+      sourceId: sourceId,
     );
   }
 
